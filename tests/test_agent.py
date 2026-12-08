@@ -2,7 +2,8 @@ from loopsmith.agent import Agent
 from loopsmith.context import SUMMARY_SYSTEM_PROMPT, SummaryReport, TrimReport
 from loopsmith.llm import Message, ModelError, ModelReply, ToolCall, ToolResult, Usage
 from loopsmith.llm.fake import FakeClient
-from loopsmith.tools import Tool, ToolError
+from loopsmith.subagent import SubAgents
+from loopsmith.tools import Tool, ToolError, Workspace, research_tools
 
 
 def make_tool(name: str, run) -> Tool:
@@ -328,6 +329,68 @@ def test_a_big_new_result_is_counted_before_the_next_request_is_sent():
     Agent(client, tools=[big_tool(), huge], context_budget=30_000).run("Go")
 
     assert first_result_seen_by_last_call(client).startswith("[Old output removed")
+
+
+def test_trimmed_command_output_can_be_recalled():
+    # Four command turns, the fourth over budget, so the first command's
+    # output is trimmed and kept. The model then asks for it back.
+    command = make_tool("run_command", lambda args: "x" * 6_000)
+
+    def command_call(input_tokens: int) -> ModelReply:
+        return ModelReply("", (ToolCall("run_command", {}),), usage=Usage(input_tokens, 10))
+
+    client = FakeClient(
+        [
+            command_call(1_000),
+            command_call(3_000),
+            command_call(5_000),
+            command_call(50_000),
+            ToolCall("recall_output", {"id": 1}),
+            "Done.",
+        ]
+    )
+
+    Agent(client, tools=[command], context_budget=30_000).run("Go")
+
+    history = client.calls[-1][0]
+    results = [m.tool_results[0] for m in history if m.role == "tool"]
+    assert results[0].content.endswith("call recall_output with id 1 to see it again.]")
+    assert results[-1].name == "recall_output"
+    assert results[-1].content == "[output 1, from run_command]\n" + "x" * 6_000
+
+
+def test_there_is_no_recall_tool_when_trimming_is_off():
+    command = make_tool("run_command", lambda args: "ok")
+    client = FakeClient(["Done."])
+
+    Agent(client, tools=[command], context_budget=0).run("Go")
+
+    _, _, tools = client.calls[0]
+    assert [tool.name for tool in tools] == ["run_command"]
+
+
+def test_there_is_no_recall_tool_without_a_tool_whose_output_is_kept():
+    # Like a sub-agent, which only lists and reads files: trimming is on,
+    # but nothing it trims is ever kept. A live run showed a sub-agent
+    # trying the tool anyway when it was offered.
+    client = FakeClient(["Done."])
+
+    Agent(client, tools=[echo_tool()], context_budget=30_000).run("Go")
+
+    _, _, tools = client.calls[0]
+    assert [tool.name for tool in tools] == ["echo"]
+
+
+def test_a_real_sub_agent_gets_no_recall_tool(tmp_path):
+    client = FakeClient([ToolCall("delegate", {"task": "Where?"}), "Here.", "Done."])
+    subagents = SubAgents(client, research_tools(Workspace(tmp_path)))
+
+    Agent(client, tools=[subagents.tool()]).run("Go")
+
+    main_tools = [tool.name for tool in client.calls[0][2]]
+    sub_tools = [tool.name for tool in client.calls[1][2]]
+    assert main_tools == ["delegate", "recall_output"]
+    assert sub_tools == ["list_files", "read_file"]
 
 
 def test_trim_observer_is_told_what_was_trimmed():

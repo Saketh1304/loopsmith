@@ -29,6 +29,13 @@ KEEP_RECENT_TOOL_TURNS = 3
 # Results shorter than this are left alone. Replacing them saves little.
 MIN_TRIM_CHARS = 1_000
 
+# Tools whose output is kept when it is trimmed, so the model can get it
+# back with recall_output instead of repeating the call (decision 72).
+# Running a command again is slow and may not give the same output, and
+# asking a sub-agent again costs several model calls. A file is better
+# read again: that is cheap and shows what the file holds now.
+RECALLABLE_TOOLS = frozenset({"run_command", "delegate"})
+
 # A rough figure for sizing one tool result. The exact count for a whole
 # request comes from the provider; this is only used to decide how many
 # results to trim. Code and command output measured about 3 on Gemini.
@@ -49,9 +56,9 @@ SUMMARY_SYSTEM_PROMPT = (
     "2. What has been done, including every file created or changed.\n"
     "3. What was learned: facts about the code, test results, errors.\n"
     "4. What is left to do.\n"
-    "Be specific. Keep file names, function names, commands and exact error "
-    "messages. Do not invent anything that is not in the record. Stay under "
-    "400 words."
+    "Be specific. Keep file names, function names, commands, output numbers "
+    "(such as \"kept as output 3\") and exact error messages. Do not invent "
+    "anything that is not in the record. Stay under 400 words."
 )
 
 
@@ -83,10 +90,40 @@ class TrimmedResult(ToolResult):
     only `content` (the note) is ever sent to the model. `original` keeps
     the text that was removed, for the summariser alone: a summary should
     say what was learned from the output, not just that a tool ran
-    (decision 62). In Java this would be a subclass adding one field.
+    (decision 62). In Java this would be a subclass adding fields.
+    `output_number` is set when the text was also kept for recall_output.
     """
 
     original: str = ""
+    output_number: int | None = None
+
+
+class TrimmedOutputs:
+    """Output that trimming removed, kept so the model can ask for it
+    again with recall_output (decision 72). Numbered from 1, in the order
+    it was trimmed.
+
+    It lives in loopsmith's own process on this machine, like the rest of
+    the history, never in the sandbox, so no command can read or change
+    it. In Java this would be a class wrapping a List<Entry>.
+    """
+
+    def __init__(self) -> None:
+        self._outputs: list[tuple[str, str]] = []  # (tool name, text)
+
+    def __len__(self) -> int:
+        return len(self._outputs)
+
+    def add(self, tool_name: str, text: str) -> int:
+        """Keep one output and return its number."""
+        self._outputs.append((tool_name, text))
+        return len(self._outputs)
+
+    def get(self, number: int) -> tuple[str, str] | None:
+        """The tool name and text of output `number`, or None."""
+        if 1 <= number <= len(self._outputs):
+            return self._outputs[number - 1]
+        return None
 
 
 def estimate_tokens(text: str) -> int:
@@ -107,12 +144,15 @@ def trim_history(
     messages: list[Message],
     tokens_to_free: int,
     keep_recent: int = KEEP_RECENT_TOOL_TURNS,
+    outputs: TrimmedOutputs | None = None,
 ) -> tuple[list[Message], TrimReport]:
     """Replace the oldest large tool results with a short note.
 
     Works from the oldest result forward and stops once about
     `tokens_to_free` tokens have been freed, or when nothing eligible is
-    left. Returns a new list; the one passed in is not changed.
+    left. Returns a new list; the one passed in is not changed. With
+    `outputs`, the removed text of RECALLABLE_TOOLS is added to it, and
+    the note gives its number.
 
     Only the text of a result is replaced. The result itself stays, with
     its name and id, because the provider rejects a history in which a
@@ -132,7 +172,10 @@ def trim_history(
         results = []
         for result in messages[position].tool_results:
             if freed < tokens_to_free and len(result.content) >= MIN_TRIM_CHARS:
-                note = _note_for(result)
+                number = None
+                if outputs is not None and result.name in RECALLABLE_TOOLS:
+                    number = outputs.add(result.name, result.content)
+                note = _note_for(result, number)
                 freed += estimate_tokens(result.content) - estimate_tokens(note)
                 count += 1
                 if first_changed is None:
@@ -143,6 +186,7 @@ def trim_history(
                     is_error=result.is_error,
                     id=result.id,
                     original=result.content,
+                    output_number=number,
                 )
             results.append(result)
         # `replace` copies a frozen dataclass with one field changed, like
@@ -154,11 +198,17 @@ def trim_history(
     return trimmed, report
 
 
-def _note_for(result: ToolResult) -> str:
-    return (
+def _note_for(result: ToolResult, output_number: int | None = None) -> str:
+    removed = (
         f"[Old output removed to save space: {len(result.content):,} characters "
-        f"from {result.name}. Run the tool again if you still need it.]"
+        f"from {result.name}."
     )
+    if output_number is not None:
+        return (
+            f"{removed} It is kept as output {output_number}: call recall_output "
+            f"with id {output_number} to see it again.]"
+        )
+    return f"{removed} Run the tool again if you still need it.]"
 
 
 def split_history(
@@ -227,7 +277,12 @@ def render_transcript(messages: list[Message]) -> str:
             # to SUMMARY_RESULT_CHARS: the summary has to say what the
             # output told the agent, not that it was removed.
             text = result.original if isinstance(result, TrimmedResult) else result.content
-            lines.append(f"{result.name} {kind}: {_shorten(text)}")
+            # The number goes into the record, so the summary can keep it and
+            # recall_output still works once the note itself is summarised away.
+            kept = ""
+            if isinstance(result, TrimmedResult) and result.output_number is not None:
+                kept = f" (kept as output {result.output_number})"
+            lines.append(f"{result.name} {kind}{kept}: {_shorten(text)}")
     return "\n".join(lines)
 
 

@@ -37,6 +37,7 @@ def test_sends_task_to_model_and_prints_reply(monkeypatch, tmp_path, capsys):
         "write_file",
         "run_command",
         "delegate",
+        "recall_output",
     }
 
 

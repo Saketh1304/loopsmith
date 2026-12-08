@@ -4,6 +4,8 @@ from loopsmith.context import (
     KEEP_RECENT_TOOL_TURNS,
     MIN_TRIM_CHARS,
     SUMMARY_RESULT_CHARS,
+    SUMMARY_SYSTEM_PROMPT,
+    TrimmedOutputs,
     TrimmedResult,
     TrimReport,
     estimate_history_tokens,
@@ -54,6 +56,86 @@ def test_the_oldest_large_result_is_replaced_with_a_note():
     assert texts[1:] == ["b", "c", "d"]
     assert report.results_trimmed == 1
     assert report.tokens_freed == estimate_tokens(BIG) - estimate_tokens(texts[0])
+
+
+def history_of(name: str, *contents: str) -> list[Message]:
+    messages = [Message("user", "do the task")]
+    for number, content in enumerate(contents, start=1):
+        messages += tool_turn(content, f"call-{number}", name=name)
+    return messages
+
+
+def test_trimmed_command_output_is_kept_and_the_note_gives_its_number():
+    outputs = TrimmedOutputs()
+
+    trimmed, _ = trim_history(
+        history_of("run_command", BIG, "b", "c", "d"), tokens_to_free=100, outputs=outputs
+    )
+
+    assert result_texts(trimmed)[0] == (
+        "[Old output removed to save space: 6,000 characters from run_command. "
+        "It is kept as output 1: call recall_output with id 1 to see it again.]"
+    )
+    assert outputs.get(1) == ("run_command", BIG)
+    assert trimmed[2].tool_results[0].output_number == 1
+
+
+def test_a_sub_agents_answer_is_kept_too():
+    outputs = TrimmedOutputs()
+
+    trim_history(history_of("delegate", BIG, "b", "c", "d"), tokens_to_free=100, outputs=outputs)
+
+    assert outputs.get(1) == ("delegate", BIG)
+
+
+def test_a_file_read_is_not_kept_because_reading_again_is_better():
+    # Reading the file again is cheap, and it shows what the file holds now,
+    # which a kept copy might not.
+    outputs = TrimmedOutputs()
+
+    trimmed, _ = trim_history(
+        history_of("read_file", BIG, "b", "c", "d"), tokens_to_free=100, outputs=outputs
+    )
+
+    assert len(outputs) == 0
+    assert result_texts(trimmed)[0].endswith("Run the tool again if you still need it.]")
+    assert trimmed[2].tool_results[0].output_number is None
+
+
+def test_without_a_store_command_output_is_only_removed():
+    trimmed, _ = trim_history(history_of("run_command", BIG, "b", "c", "d"), tokens_to_free=100)
+
+    assert result_texts(trimmed)[0].endswith("Run the tool again if you still need it.]")
+
+
+def test_kept_outputs_are_numbered_in_the_order_they_were_trimmed():
+    outputs = TrimmedOutputs()
+    first, second = "1" * 6_000, "2" * 6_000
+    messages = history_of("run_command", first, second, "c", "d", "e")
+
+    # One result per trim: each call frees just enough for one.
+    messages, _ = trim_history(messages, tokens_to_free=100, outputs=outputs)
+    messages, _ = trim_history(messages, tokens_to_free=100, outputs=outputs)
+
+    assert outputs.get(1) == ("run_command", first)
+    assert outputs.get(2) == ("run_command", second)
+    assert outputs.get(3) is None
+    assert outputs.get(0) is None
+
+
+def test_the_summary_record_keeps_the_output_number():
+    # Once the note is summarised away, the summary is the only place the
+    # model can still find the number to recall.
+    trimmed, _ = trim_history(
+        history_of("run_command", BIG, "b", "c", "d"),
+        tokens_to_free=100,
+        outputs=TrimmedOutputs(),
+    )
+
+    record = render_transcript(trimmed)
+
+    assert "run_command result (kept as output 1): xxx" in record
+    assert "output numbers" in SUMMARY_SYSTEM_PROMPT
 
 
 def test_a_trimmed_result_keeps_its_name_id_and_error_flag():

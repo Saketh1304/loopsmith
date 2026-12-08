@@ -15,8 +15,10 @@ from typing import Callable
 
 from loopsmith.context import (
     DEFAULT_CONTEXT_BUDGET,
+    RECALLABLE_TOOLS,
     SUMMARY_SYSTEM_PROMPT,
     SummaryReport,
+    TrimmedOutputs,
     TrimReport,
     estimate_history_tokens,
     split_history,
@@ -35,6 +37,7 @@ from loopsmith.llm.base import (
     Usage,
 )
 from loopsmith.tools.base import Tool, ToolError
+from loopsmith.tools.recall import recall_output_tool
 
 DEFAULT_MAX_STEPS = 20
 
@@ -86,6 +89,17 @@ class Agent:
         on_summary: SummaryObserver | None = None,
     ):
         self._client = client
+        # The output of commands and sub-agents that trimming removes is
+        # kept here, and recall_output gives it back (decision 72). The tool
+        # is there from the first step: adding it at the first trim would
+        # change the start of every request after, which the provider's
+        # cache depends on (decision 44). Only an agent that trims and has
+        # a tool whose output is kept gets it. A sub-agent, which only lists
+        # and reads files, never has anything to recall, and in a live run
+        # the tool's mere presence made one try it anyway.
+        self._trimmed_outputs = TrimmedOutputs()
+        if context_budget and any(tool.name in RECALLABLE_TOOLS for tool in tools):
+            tools = [*tools, recall_output_tool(self._trimmed_outputs)]
         self._tools = {tool.name: tool for tool in tools}
         self._system = system
         self._max_steps = max_steps
@@ -164,7 +178,9 @@ class Agent:
         budget = self._context_budget
         if not budget or tokens <= budget:
             return messages, tokens
-        trimmed, report = trim_history(messages, tokens - trim_target(budget))
+        trimmed, report = trim_history(
+            messages, tokens - trim_target(budget), outputs=self._trimmed_outputs
+        )
         if report.results_trimmed and self._on_trim is not None:
             self._on_trim(report)
         return trimmed, tokens - report.tokens_freed

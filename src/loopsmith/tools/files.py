@@ -89,7 +89,7 @@ def _diff(old: str, new: str, name: str) -> str:
 # --- Read-only tools ---
 
 
-def _optional_line(args: dict, name: str) -> int | None:
+def optional_line(args: dict, name: str) -> int | None:
     """Read an optional line number (counted from 1), or raise a ToolError."""
     value = args.get(name)
     if value is None:
@@ -106,7 +106,7 @@ def _optional_line(args: dict, name: str) -> int | None:
     return value
 
 
-def _capped(text: str, first_line: int = 1) -> str:
+def capped(text: str, first_line: int = 1) -> str:
     """Cut text that is too long to send, and say where to read on from."""
     if len(text) <= MAX_FILE_CHARS:
         return text
@@ -121,7 +121,7 @@ def _capped(text: str, first_line: int = 1) -> str:
     )
 
 
-def _line_range(text: str, start: int, end: int | None, name: str) -> str:
+def line_range(text: str, start: int, end: int | None, name: str) -> str:
     """Lines `start` to `end` of the text, both included, under a header
     that says where they are, so the model knows how much it has not seen."""
     lines = text.splitlines(keepends=True)
@@ -132,14 +132,14 @@ def _line_range(text: str, start: int, end: int | None, name: str) -> str:
         raise ToolError(f"end_line ({end}) is before start_line ({start}).")
     end = total if end is None else min(end, total)
     header = f"[{name}: lines {start} to {end} of {total}]\n"
-    return header + _capped("".join(lines[start - 1 : end]), first_line=start)
+    return header + capped("".join(lines[start - 1 : end]), first_line=start)
 
 
 def read_file_tool(workspace: Workspace) -> Tool:
     def run(args: dict) -> str:
         path = workspace.resolve(require_string(args, "path"))
-        start = _optional_line(args, "start_line")
-        end = _optional_line(args, "end_line")
+        start = optional_line(args, "start_line")
+        end = optional_line(args, "end_line")
         if is_secrets_file(path):
             # File contents are sent to the model provider. Keys must not be.
             raise ToolError(f"'{path.name}' holds secrets and cannot be read.")
@@ -152,10 +152,10 @@ def read_file_tool(workspace: Workspace) -> Tool:
         except UnicodeDecodeError:
             raise ToolError(f"'{workspace.display(path)}' is not a text file.") from None
         if start is None and end is None:
-            return _capped(text)
+            return capped(text)
         # Reading part of a file keeps a large file from filling the
         # history, where it would be sent again on every later step.
-        return _line_range(text, start or 1, end, workspace.display(path))
+        return line_range(text, start or 1, end, workspace.display(path))
 
     return Tool(
         name="read_file",
