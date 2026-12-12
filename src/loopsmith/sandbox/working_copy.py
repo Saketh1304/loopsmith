@@ -17,14 +17,13 @@ assume nobody else changes the file, and check before writing.
 
 import difflib
 import hashlib
-import os
 import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
-from loopsmith.secret_files import SKIPPED_FOLDERS, is_secrets_file
+from loopsmith.links import walk
+from loopsmith.secret_files import is_secrets_file
 
 # The review shows each file's diff up to this many lines, and this many in
 # all. The rest can be read in the copy itself.
@@ -42,6 +41,10 @@ class Changes:
     deleted: tuple[str, ...] = ()
     # Secrets files that appeared in the copy. They are never copied back.
     skipped: tuple[str, ...] = ()
+    # Links, which point at paths inside the container; on Windows this
+    # machine cannot even open one made there. Never copied back either
+    # (decision 81).
+    links: tuple[str, ...] = ()
 
     @property
     def count(self) -> int:
@@ -82,8 +85,8 @@ class WorkingCopy:
         # caught (decision 70).
         root = Path(tempfile.mkdtemp(prefix="loopsmith-copy-")).resolve()
         fingerprints = {}
-        for relative, source in _files(project):
-            if is_secrets_file(source):
+        for relative, source, link in walk(project):
+            if link or is_secrets_file(source):
                 continue
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -93,14 +96,17 @@ class WorkingCopy:
 
     def changes(self) -> Changes:
         """Compare the copy with the fingerprints taken when it was made."""
-        added, modified, skipped = [], [], []
+        added, modified, skipped, links = [], [], [], []
         seen = set()
-        for relative, path in _files(self.root):
-            if is_secrets_file(path):
-                skipped.append(relative)
-                continue
+        for relative, path, link in walk(self.root):
+            # Seen even when left out, so a project file that the agent
+            # replaced with a link is left alone, not deleted.
             seen.add(relative)
-            if relative not in self._fingerprints:
+            if link:
+                links.append(relative)
+            elif is_secrets_file(path):
+                skipped.append(relative)
+            elif relative not in self._fingerprints:
                 added.append(relative)
             elif _fingerprint(path) != self._fingerprints[relative]:
                 modified.append(relative)
@@ -110,6 +116,7 @@ class WorkingCopy:
             modified=tuple(sorted(modified)),
             deleted=tuple(sorted(deleted)),
             skipped=tuple(sorted(skipped)),
+            links=tuple(sorted(links)),
         )
 
     def review(self, changes: Changes) -> str:
@@ -122,6 +129,7 @@ class WorkingCopy:
         ):
             lines += [f"  {label:<8} {relative}" for relative in group]
         lines += [f"  not copied back (a secrets file): {relative}" for relative in changes.skipped]
+        lines += [f"  not copied back (a link): {relative}" for relative in changes.links]
 
         diff = []
         for relative in changes.modified + changes.added:
@@ -186,21 +194,6 @@ class WorkingCopy:
             omitted = len(lines) - MAX_DIFF_LINES_PER_FILE
             lines = lines[:MAX_DIFF_LINES_PER_FILE] + [f"[... {omitted:,} more lines of this file]"]
         return lines
-
-
-def _files(root: Path) -> Iterator[tuple[str, Path]]:
-    """Every ordinary file under `root`, with its path relative to `root`.
-
-    Skips tool folders and symbolic links. A function with `yield` is a
-    generator: it hands out one item at a time, like a Java Iterator.
-    """
-    for folder, subfolders, files in os.walk(root):
-        subfolders[:] = [name for name in subfolders if name not in SKIPPED_FOLDERS]
-        for name in files:
-            path = Path(folder) / name
-            if name in SKIPPED_FOLDERS or path.is_symlink():
-                continue
-            yield path.relative_to(root).as_posix(), path
 
 
 def _fingerprint(path: Path) -> str:

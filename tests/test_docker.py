@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 import loopsmith.cli
-from loopsmith.cli import main, system_prompt
+from loopsmith.cli import main, short_list, system_prompt
 from loopsmith.config import API_KEY_VAR
 from loopsmith.llm import ModelError, ModelReply, ToolCall
 from loopsmith.llm.fake import FakeClient
@@ -826,6 +826,48 @@ def test_no_changes_means_no_question(fake_sandbox, tmp_path, capsys):
     assert not fake_sandbox.made[0].root.exists()
 
 
+WRITE_PYTHON3 = ToolCall("write_file", {"path": "python3", "content": "x\n"})
+
+
+def python3_becomes_a_link_at_reply(number: int, unopenable):
+    """For FakeClient's after_each: from reply `number` on, after the tools
+    of the earlier replies have run, the file "python3" behaves as Windows
+    sees a link made in the container (decision 81). Any earlier, and
+    write_file would refuse to write it."""
+    replies = 0
+
+    def after_each() -> None:
+        # nonlocal: assign to the outer function's variable. A Java lambda
+        # could not; it would need an AtomicInteger.
+        nonlocal replies
+        replies += 1
+        if replies == number:
+            unopenable("python3")
+
+    return after_each
+
+
+def test_links_are_named_when_nothing_else_changed(fake_sandbox, tmp_path, capsys, unopenable):
+    confirm = ReviewAnswer(True)
+    client = FakeClient(
+        [WRITE_PYTHON3, "Done."], after_each=python3_becomes_a_link_at_reply(2, unopenable)
+    )
+
+    main(["make a venv", "--sandbox", "--yes"], client=client, confirm_apply=confirm)
+
+    err = capsys.readouterr().err
+    assert confirm.reviews == []  # nothing to apply, so no question
+    assert "no changes to apply" in err
+    assert "not copied back (links): python3" in err
+    assert not os.path.lexists(tmp_path / "python3")
+    assert not fake_sandbox.made[0].root.exists()
+
+
+def test_a_long_list_of_names_is_shortened():
+    assert short_list(("a",)) == "a"
+    assert short_list(tuple("abcdefg")) == "a, b, c, d, e and 2 more"
+
+
 def test_a_run_that_stops_early_applies_nothing_and_keeps_the_changes(
     fake_sandbox, tmp_path, capsys
 ):
@@ -936,6 +978,20 @@ def test_with_no_changes_nothing_is_committed_and_the_clone_is_removed(
 
     assert "no changes, so nothing was committed" in capsys.readouterr().err
     assert not fake_sandbox.made[0].root.exists()
+
+
+def test_links_are_left_out_of_the_commit_and_named(fake_sandbox, source_repo, capsys, unopenable):
+    client = FakeClient(
+        [EDIT_STATS, WRITE_PYTHON3, "Done."], after_each=python3_becomes_a_link_at_reply(3, unopenable)
+    )
+
+    exit_code = main(["Fix the bug", "--repo", str(source_repo), "--yes"], client=client)
+
+    err = capsys.readouterr().err
+    assert exit_code == 0
+    assert "committed 1 changed file on branch" in err
+    assert "M  stats.py" in err
+    assert "not committed (links): python3" in err
 
 
 def test_a_run_stopped_by_the_time_limit_is_still_committed(fake_sandbox, source_repo, clock):

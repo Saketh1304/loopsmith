@@ -3,8 +3,17 @@
 import difflib
 from pathlib import Path
 
+from loopsmith.links import cannot_open
 from loopsmith.secret_files import is_secrets_file
 from loopsmith.tools.base import Tool, ToolError, require_string
+
+# What the tools say about an entry this machine cannot open: on Windows, a
+# link made inside the container (decision 81). Inside the container it
+# still works as a link.
+CANNOT_OPEN = (
+    "is a link that this machine cannot open, most likely made by a command "
+    "in the container, where it still works"
+)
 
 MAX_FILE_CHARS = 40_000
 MAX_LIST_ENTRIES = 200
@@ -40,6 +49,8 @@ class Workspace:
             raise ToolError(f"'{target.name}' holds secrets and cannot be changed.")
         if ".git" in target.relative_to(self.root).parts:
             raise ToolError("Files inside .git cannot be changed.")
+        if cannot_open(target):
+            raise ToolError(f"'{self.display(target)}' {CANNOT_OPEN}. It cannot be changed here.")
         if target.is_dir():
             raise ToolError(f"'{self.display(target)}' is a folder, not a file.")
         return target
@@ -143,6 +154,8 @@ def read_file_tool(workspace: Workspace) -> Tool:
         if is_secrets_file(path):
             # File contents are sent to the model provider. Keys must not be.
             raise ToolError(f"'{path.name}' holds secrets and cannot be read.")
+        if cannot_open(path):
+            raise ToolError(f"'{workspace.display(path)}' {CANNOT_OPEN}.")
         if path.is_dir():
             raise ToolError(f"'{workspace.display(path)}' is a folder. Use list_files on it.")
         if not path.is_file():
@@ -200,7 +213,12 @@ def list_files_tool(workspace: Workspace) -> Tool:
         for entry in sorted(folder.iterdir(), key=lambda e: e.name.lower()):
             if entry.name in SKIPPED_NAMES:
                 continue
-            names.append(entry.name + "/" if entry.is_dir() else entry.name)
+            if cannot_open(entry):
+                # Asking whether it is a folder would fail, and with it the
+                # whole listing (decision 81).
+                names.append(f"{entry.name} (a link this machine cannot open)")
+            else:
+                names.append(entry.name + "/" if entry.is_dir() else entry.name)
 
         if not names:
             return "(empty folder)"

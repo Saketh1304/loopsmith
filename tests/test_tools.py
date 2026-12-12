@@ -201,6 +201,40 @@ def test_list_files_missing_folder(workspace):
         list_files_tool(workspace).run({"path": "nope"})
 
 
+# --- Links the machine cannot open (decision 81) ---
+# How Windows sees a link made by a command in the container. Each of these
+# used to fail with "Tool crashed: OSError: [WinError 1920]", and for
+# list_files the whole listing was lost.
+
+
+def test_list_files_names_a_link_it_cannot_open_instead_of_failing(workspace, unopenable):
+    (workspace.root / "src" / "lib64").mkdir()
+    unopenable("lib64")
+
+    listing = list_files_tool(workspace).run({"path": "src"}).splitlines()
+
+    assert listing == ["lib64 (a link this machine cannot open)", "util.py"]
+
+
+def test_read_file_explains_a_link_it_cannot_open(workspace, unopenable):
+    (workspace.root / "python3").write_bytes(b"x\n")
+    unopenable("python3")
+
+    with pytest.raises(ToolError, match="'python3' is a link that this machine cannot open"):
+        read_file_tool(workspace).run({"path": "python3"})
+
+
+def test_a_link_it_cannot_open_cannot_be_changed(workspace, unopenable):
+    (workspace.root / "python3").write_bytes(b"x\n")
+    unopenable("python3")
+
+    with pytest.raises(ToolError, match="cannot be changed here"):
+        write_file_tool(workspace).run({"path": "python3", "content": "y\n"})
+    with pytest.raises(ToolError, match="cannot be changed here"):
+        edit_file_tool(workspace).preview({"path": "python3", "old_text": "x", "new_text": "y"})
+    assert (workspace.root / "python3").read_bytes() == b"x\n"
+
+
 def test_tool_specs_describe_the_tools(workspace):
     specs = {tool.name: tool.spec for tool in default_tools(workspace)}
 

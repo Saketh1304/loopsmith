@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from loopsmith.config import API_KEY_VAR
+from loopsmith.links import walk
 from loopsmith.secret_files import SKIPPED_FOLDERS
 
 # The commits are by loopsmith, not by the person who ran it, who did not
@@ -138,6 +139,12 @@ def remove_tree(path: Path) -> None:
     """
 
     def make_writable_and_retry(function, target, _error):
+        if function is os.scandir:
+            # A folder this machine cannot open: on Windows, a link to a
+            # folder made inside the container (decision 81). Trying again
+            # fails the same way; rmtree goes on and deletes the link itself
+            # with os.rmdir, which works on it.
+            return
         os.chmod(target, stat.S_IWRITE)
         function(target)
 
@@ -160,6 +167,10 @@ class CommitResult:
     branch: str
     commit: str  # the short hash
     files: tuple[str, ...]  # "M  stats.py": git's letter for the change, then the path
+    # Links left out of the commit: they point at paths inside the
+    # container, and on Windows git cannot even read one made there
+    # (decision 81).
+    links: tuple[str, ...] = ()
 
 
 class Clone:
@@ -245,11 +256,18 @@ class Clone:
             handle.write("\n".join(LOCAL_EXCLUDES) + "\n")
 
     def commit(self, branch: str, message: str) -> CommitResult | None:
-        """Commit every change on a new branch (decision 79).
+        """Commit every change on a new branch (decision 79), except links
+        (decision 81).
 
         Returns None when nothing changed, and then no branch is made.
         """
-        self._git("add", "--all")
+        links = tuple(sorted(relative for relative, _, link in walk(self.root) if link))
+        # A pathspec names the paths a git command works on. Each link gets
+        # one that leaves out exactly that path: "exclude" leaves it out,
+        # "literal" reads characters such as * as themselves, and "top"
+        # counts the path from the top of the clone.
+        excluded = [f":(top,exclude,literal){relative}" for relative in links]
+        self._git("add", "--all", "--", ".", *excluded)
         code, _ = self._run("diff", "--cached", "--quiet")
         if code == 0:
             return None  # exit code 0: nothing staged, nothing changed
@@ -267,7 +285,7 @@ class Clone:
         commit = self._git("rev-parse", "--short", "HEAD")
         listed = self._git("show", "--name-status", "--format=", "HEAD")
         files = tuple(line.replace("\t", "  ", 1) for line in listed.splitlines() if line)
-        return CommitResult(branch, commit, files)
+        return CommitResult(branch, commit, files, links)
 
     def remove(self) -> None:
         remove_tree(self.root)

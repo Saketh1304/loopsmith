@@ -336,6 +336,13 @@ def make_executor(args: argparse.Namespace, root: Path, git_dir: Path) -> Execut
     return executor
 
 
+def short_list(names: tuple[str, ...], limit: int = 5) -> str:
+    """The first few names, then how many more."""
+    shown = ", ".join(names[:limit])
+    rest = len(names) - limit
+    return f"{shown} and {rest} more" if rest > 0 else shown
+
+
 # --- Working on a copy (decisions 68 and 69) ---
 
 # Shown the review of the changes; returns True to copy them back into the
@@ -377,6 +384,9 @@ def finish_copy(copy: WorkingCopy, confirm: ApplyConfirmer | None) -> None:
     changes = copy.changes()
     if changes.count == 0:
         print("  .. no changes to apply", file=sys.stderr)
+        if changes.links:
+            # Otherwise named in the review; here there is no review.
+            print(f"  .. not copied back (links): {short_list(changes.links)}", file=sys.stderr)
         copy.remove()
         return
     if confirm is None:
@@ -459,6 +469,8 @@ def finish_clone(clone: Clone, task: str, result: AgentResult | None) -> None:
     )
     for line in committed.files:
         print(f"       {line}", file=sys.stderr)
+    if committed.links:
+        print(f"  .. not committed (links): {short_list(committed.links)}", file=sys.stderr)
     print(
         f'  .. the clone is in {clone.root}; see the commit with: git -C "{clone.root}" show',
         file=sys.stderr,

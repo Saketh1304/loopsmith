@@ -18,6 +18,7 @@ from loopsmith.cli import main
 from loopsmith.config import API_KEY_VAR
 from loopsmith.llm import ToolCall
 from loopsmith.llm.fake import FakeClient
+from loopsmith.repo import Clone
 from loopsmith.sandbox import (
     IMAGE_DESCRIPTION,
     CommandTimedOut,
@@ -353,3 +354,51 @@ def test_a_repo_run_sees_a_clean_clone_and_commits_the_change(
     results = [m.tool_results[0].content for m in history if m.role == "tool"]
     assert results[0] == "exit code: 0\n(no output)"
     assert results[2] == "exit code: 0\nM stats.py"
+
+
+# --- Links made in the container (decision 81) ---
+# On Windows these are the real thing: links Windows cannot open. On Linux
+# (CI's docker job) they are ordinary symbolic links.
+
+MAKE_LINKS = "ln -s stats.py link.py && mkdir real && ln -s real folder-link"
+
+
+def test_links_made_in_the_container_stay_out_of_the_review_and_the_project(
+    tmp_path, sandbox_image
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "stats.py").write_bytes(b"buggy\n")
+    copy = WorkingCopy.create(project)
+    try:
+        with open_box(copy.root, sandbox_image) as box:
+            assert box.run(f"{MAKE_LINKS} && printf 'fixed\\n' > stats.py", 60).exit_code == 0
+
+        changes = copy.changes()
+        review = copy.review(changes)  # stopped with WinError 1920 before
+        report = copy.apply(changes)
+
+        assert changes.links == ("folder-link", "link.py")
+        assert "  not copied back (a link): link.py" in review.splitlines()
+        assert report.applied == ("stats.py",)
+        assert (project / "stats.py").read_bytes() == b"fixed\n"
+        assert sorted(entry.name for entry in project.iterdir()) == ["stats.py"]
+    finally:
+        copy.remove()
+    assert not copy.root.exists()  # links and all
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git on this machine")
+def test_links_made_in_the_container_stay_out_of_the_commit(source_repo, sandbox_image):
+    clone = Clone.create(str(source_repo))
+    try:
+        with open_box(clone.root, sandbox_image, git_dir=clone.root / ".git") as box:
+            assert box.run(f"{MAKE_LINKS} && printf 'fixed\\n' > stats.py", 60).exit_code == 0
+
+        committed = clone.commit("loopsmith/t-1", "msg")  # git failed here before
+
+        assert committed.files == ("M  stats.py",)
+        assert committed.links == ("folder-link", "link.py")
+    finally:
+        clone.remove()
+    assert not clone.root.exists()  # left behind before

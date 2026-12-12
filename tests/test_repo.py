@@ -1,6 +1,8 @@
 """Tests for working on a fresh clone. They use real git on small
 repositories in pytest's folders, never the network (decision 78)."""
 
+import errno
+import os
 import re
 import subprocess
 import tempfile
@@ -18,6 +20,7 @@ from loopsmith.repo import (
     branch_name,
     clone_url,
     commit_message,
+    remove_tree,
     run_git,
 )
 
@@ -239,6 +242,70 @@ def test_the_users_own_pre_commit_hook_does_not_apply(clone, tmp_path, monkeypat
     (clone.root / "stats.py").write_bytes(b"fixed\n")
 
     assert clone.commit("loopsmith/t-1", "msg") is not None
+
+
+# --- Links (decision 81) ---
+
+
+def test_links_are_left_out_of_the_commit_and_named(clone, symlink):
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+    (clone.root / "real").mkdir()
+    (clone.root / "real" / "a.py").write_bytes(b"x\n")
+    symlink(clone.root / "link.py", "stats.py")
+    symlink(clone.root / "folder-link", "real")
+
+    committed = clone.commit("loopsmith/t-1", "msg")
+
+    assert sorted(committed.files) == ["A  real/a.py", "M  stats.py"]
+    assert committed.links == ("folder-link", "link.py")
+    assert git_out(clone.root, "ls-files") == "README.md\nreal/a.py\nstats.py"
+
+
+def test_what_this_machine_cannot_open_is_left_out_of_the_commit(clone, unopenable):
+    # How Windows sees what `python -m venv env` makes in the container.
+    # Before decision 81, git stopped the whole commit with "unable to
+    # index file 'env/bin/python3'", so none of the agent's work was saved.
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+    (clone.root / "env" / "bin").mkdir(parents=True)
+    (clone.root / "env" / "bin" / "python3").write_bytes(b"x\n")
+    (clone.root / "env" / "pyvenv.cfg").write_bytes(b"home = /usr/local/bin\n")
+    unopenable("python3")
+
+    committed = clone.commit("loopsmith/t-1", "msg")
+
+    assert sorted(committed.files) == ["A  env/pyvenv.cfg", "M  stats.py"]
+    assert committed.links == ("env/bin/python3",)
+    untracked = git_out(clone.root, "status", "--porcelain", "--untracked-files=all")
+    assert untracked == "?? env/bin/python3"
+
+
+def test_nothing_but_links_means_no_commit(clone, unopenable):
+    (clone.root / "python3").write_bytes(b"x\n")
+    unopenable("python3")
+
+    assert clone.commit("loopsmith/t-1", "msg") is None
+
+
+def test_removing_gets_past_a_folder_it_cannot_open(tmp_path, monkeypatch):
+    # On Windows, a link to a folder made inside the container cannot be
+    # opened, only deleted. Making it writable and trying again, as for
+    # git's read-only files, failed again and stopped the whole removal,
+    # leaving the clone behind (decision 81).
+    root = tmp_path / "clone"
+    (root / "env" / "lib64").mkdir(parents=True)
+    (root / "env" / "pyvenv.cfg").write_bytes(b"x\n")
+    real_scandir = os.scandir
+
+    def scandir(path="."):
+        if isinstance(path, (str, os.PathLike)) and Path(path).name == "lib64":
+            raise OSError(errno.EINVAL, "The file cannot be accessed by the system", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    remove_tree(root)
+
+    assert not root.exists()
 
 
 # --- Names and messages ---

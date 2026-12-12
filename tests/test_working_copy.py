@@ -148,6 +148,53 @@ def test_a_secrets_file_made_in_the_copy_is_never_copied_back(copy, project):
     assert not (project / ".env.local").exists()
 
 
+# --- Links (decision 81) ---
+
+
+def test_a_link_made_in_the_copy_is_never_copied_back(copy, project, symlink):
+    symlink(copy.root / "link.py", "stats.py")
+
+    changes = copy.changes()
+    copy.apply(changes)
+
+    assert changes.links == ("link.py",)
+    assert changes.count == 0
+    assert not os.path.lexists(project / "link.py")
+
+
+def test_what_this_machine_cannot_open_is_named_and_left_out(copy, project, unopenable):
+    # How Windows sees a link made inside the container. The review used to
+    # stop with WinError 1920 here, and apply would have copied it into the
+    # project as a file Windows cannot open. os.path.lexists is used
+    # below because it does not ask what the entry is.
+    (copy.root / "python3").write_bytes(b"x\n")
+    (copy.root / "stats.py").write_bytes(b"def mean(xs):\n    return 0\n")
+    unopenable("python3")
+
+    changes = copy.changes()
+    review = copy.review(changes)
+    copy.apply(changes)
+
+    assert changes.links == ("python3",)
+    assert changes.modified == ("stats.py",)
+    assert "  not copied back (a link): python3" in review.splitlines()
+    assert not os.path.lexists(project / "python3")
+    assert (project / "stats.py").read_bytes() == b"def mean(xs):\n    return 0\n"
+
+
+def test_a_project_file_replaced_by_a_link_is_left_alone(copy, project, unopenable):
+    # A command in the container swapped notes.txt for a link. Copying a
+    # link back is impossible, and deleting the user's file would be wrong.
+    unopenable("notes.txt")
+
+    changes = copy.changes()
+    copy.apply(changes)
+
+    assert changes.links == ("notes.txt",)
+    assert changes.deleted == ()
+    assert (project / "notes.txt").read_bytes() == b"untracked notes\n"
+
+
 # --- The review ---
 
 

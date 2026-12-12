@@ -11,6 +11,7 @@ Two problems made it necessary, both found on 2026-11-24:
   ~/.loopsmith.env. Tests must never touch a real key.
 """
 
+import errno
 import os
 import subprocess
 import tempfile
@@ -76,6 +77,42 @@ class FakeClock:
 @pytest.fixture
 def clock() -> FakeClock:
     return FakeClock()
+
+
+@pytest.fixture
+def symlink():
+    """Makes a symbolic link, like `ln -s target link`, or skips the test
+    where this system does not allow them (Windows without Developer
+    Mode). Returns a function: make(link, target)."""
+
+    def make(link: Path, target: str) -> None:
+        try:
+            os.symlink(target, link, target_is_directory=(link.parent / target).is_dir())
+        except OSError:
+            pytest.skip("this system does not allow symbolic links")
+
+    return make
+
+
+@pytest.fixture
+def unopenable(monkeypatch):
+    """Makes the files and folders with the given names behave as Windows
+    sees a link made inside the container (decision 81): their folder lists
+    them, and looking at them with lstat works, but stat, which follows a
+    link, fails with "The file cannot be accessed by the system". So every
+    system can test what only Windows with Docker shows for real.
+
+    Returns a function that takes a name, such as "python3"."""
+    names = set()
+    real_stat = Path.stat
+
+    def stat(self, *, follow_symlinks=True):
+        if follow_symlinks and self.name in names:
+            raise OSError(errno.EINVAL, "The file cannot be accessed by the system", str(self))
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    return names.add
 
 
 @pytest.fixture(scope="session")
