@@ -6,12 +6,18 @@ up to an executor (see loopsmith.sandbox): on this machine by default.
 This file only decides what the model is told about it.
 """
 
+from loopsmith.budget import RunBudget
 from loopsmith.sandbox import CommandTimedOut, Executor, LocalExecutor
 from loopsmith.tools.base import Tool, ToolError, require_string
 from loopsmith.tools.files import Workspace
 
 DEFAULT_TIMEOUT_SECONDS = 60
 MAX_OUTPUT_CHARS = 20_000
+
+# With less time than this left in the run, a command is not started: it
+# would almost certainly be cut off, and in the sandbox a cut-off command
+# also costs a fresh container (decision 50).
+MIN_COMMAND_SECONDS = 5
 
 
 def _shorten(output: str) -> str:
@@ -31,6 +37,7 @@ def run_command_tool(
     workspace: Workspace,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     executor: Executor | None = None,
+    budget: RunBudget | None = None,
 ) -> Tool:
     # The same injection-with-a-default as GeminiClient's transport: real
     # use gets this machine, a test or the sandbox passes its own.
@@ -39,11 +46,29 @@ def run_command_tool(
     def preview(args: dict) -> str:
         return f"Run command: {require_string(args, 'command')}"
 
+    def time_limit_for_this_command() -> int:
+        """The usual limit, or less when the run's deadline is closer
+        (decision 74). Raises ToolError when too little time is left."""
+        time_left = budget.time_left() if budget is not None else None
+        if time_left is None or time_left >= timeout_seconds:
+            return timeout_seconds
+        if time_left < MIN_COMMAND_SECONDS:
+            raise ToolError(
+                "The command was not run: the run's time limit has almost run out."
+            )
+        return int(time_left)
+
     def run(args: dict) -> str:
         command = require_string(args, "command")
+        limit = time_limit_for_this_command()
         try:
-            result = runner.run(command, timeout_seconds)
+            result = runner.run(command, limit)
         except CommandTimedOut:
+            if limit < timeout_seconds:
+                raise ToolError(
+                    f"The command was stopped after {limit} seconds, when the run's "
+                    "time limit ran out."
+                ) from None
             raise ToolError(
                 f"The command did not finish within {timeout_seconds} seconds "
                 "and was stopped. Do not run servers or commands that wait for input."

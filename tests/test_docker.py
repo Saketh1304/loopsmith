@@ -745,6 +745,40 @@ def run_sandboxed(tmp_path, answer: bool, client=None):
     return exit_code, confirm
 
 
+def test_a_kept_copy_stays_out_of_the_real_temporary_folder(fake_sandbox, tmp_path):
+    # Answering no keeps the copy, as in a real run. In a test it must land
+    # in the test's own temporary folder (conftest.py), and never inside
+    # the project it copies.
+    run_sandboxed(tmp_path, answer=False)
+
+    [box] = fake_sandbox.made
+    assert box.root.is_relative_to(Path(tempfile.gettempdir()).resolve())
+    assert not box.root.is_relative_to(tmp_path.resolve())
+
+
+def test_the_work_so_far_is_still_offered_after_the_time_limit(fake_sandbox, tmp_path, clock):
+    # The edit is made, then time runs out before the agent finishes. As at
+    # the step limit, the change is shown for review (decision 75).
+    (tmp_path / "stats.py").write_bytes(b"buggy\n")
+    confirm = ReviewAnswer(False)
+    client = FakeClient(
+        [EDIT_STATS, ToolCall("list_files", {}), "Done."],
+        after_each=lambda: clock.advance(40),
+    )
+
+    exit_code = main(
+        ["fix the bug", "--sandbox", "--yes", "--time-limit", "1"],
+        client=client,
+        confirm_apply=confirm,
+        clock=clock,
+    )
+
+    assert exit_code == 1
+    [review] = confirm.reviews
+    assert "stats.py" in review
+    assert fake_sandbox.made[0].stopped
+
+
 def test_the_agent_and_the_container_work_on_a_copy(fake_sandbox, tmp_path, capsys):
     exit_code, confirm = run_sandboxed(tmp_path, answer=False)
 

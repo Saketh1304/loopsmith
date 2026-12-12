@@ -12,6 +12,7 @@ Two problems made it necessary, both found on 2026-11-24:
 """
 
 import os
+import tempfile
 
 import pytest
 
@@ -37,3 +38,39 @@ def isolated_settings(monkeypatch):
     # through monkeypatch or straight into os.environ.
     os.environ.clear()
     os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def private_temp_folder(tmp_path_factory, monkeypatch):
+    """Temporary files and folders go to a folder of this test's own, which
+    pytest cleans up like tmp_path.
+
+    Found on 2026-12-12: a test that ends with a kept working copy, as a
+    real run does when its changes are not applied, left that copy in the
+    real temporary folder after every test run. This is a separate folder,
+    not tmp_path, because many tests use tmp_path as the project, and a
+    copy must never be made inside the project it copies.
+    """
+    # tempfile.mkdtemp and mkstemp use this folder whenever no other is
+    # given; monkeypatch puts the real setting back after the test.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("temp")))
+
+
+class FakeClock:
+    """A clock the test moves by hand, for the run's time limit (decision
+    74). Like a fixed java.time.Clock in a Spring test: nothing really
+    waits, so a 30-minute limit is tested in microseconds."""
+
+    def __init__(self, start: float = 1_000.0):
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()

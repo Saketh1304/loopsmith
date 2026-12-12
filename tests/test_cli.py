@@ -68,6 +68,52 @@ def test_hitting_the_step_limit_exits_with_failure(monkeypatch, tmp_path, capsys
     assert "Stopped after 2 steps" in capsys.readouterr().out
 
 
+def test_the_time_limit_stops_the_run_with_a_failure_code(monkeypatch, tmp_path, capsys, clock):
+    # Each model call takes 25 seconds of a one-minute limit: calls at 0,
+    # 25 and 50 seconds go out, the one at 75 is refused.
+    monkeypatch.chdir(tmp_path)
+    client = FakeClient(
+        [ToolCall("list_files", {})] * 5, after_each=lambda: clock.advance(25)
+    )
+
+    exit_code = main(["loop", "--time-limit", "1"], client=client, clock=clock)
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "time limit: 1 minute" in captured.err
+    assert "Stopped after 3 steps: the run's time limit of 1 minute ran out." in captured.out
+    assert len(client.calls) == 3
+
+
+def test_a_time_limit_can_be_a_fraction_of_a_minute(monkeypatch, tmp_path, capsys, clock):
+    monkeypatch.chdir(tmp_path)
+
+    main(["say hello", "--time-limit", "0.5"], client=FakeClient(["Hello."]), clock=clock)
+
+    assert "time limit: 30 seconds" in capsys.readouterr().err
+
+
+def test_without_a_time_limit_nothing_is_said_about_one(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    exit_code = main(["say hello"], client=FakeClient(["Hello."]))
+
+    assert exit_code == 0
+    assert "time limit" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "soon", "inf", "nan"])
+def test_the_time_limit_must_be_minutes_above_zero(value, capsys):
+    client = FakeClient([])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["task", "--time-limit", value], client=client)
+
+    assert exit_info.value.code == 2
+    assert "--time-limit" in capsys.readouterr().err
+    assert client.calls == []
+
+
 def test_model_error_is_reported_cleanly(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
 

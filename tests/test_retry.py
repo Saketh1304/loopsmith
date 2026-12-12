@@ -1,20 +1,29 @@
 import pytest
 
+from loopsmith.budget import RunBudget, TimeLimitReached
 from loopsmith.llm import Message, ModelError, ModelReply
-from loopsmith.llm.retry import MAX_DELAY_SECONDS, RetryingClient, backoff_delay
+from loopsmith.llm.retry import (
+    MAX_DELAY_SECONDS,
+    OVERLOADED_BASE_DELAY_SECONDS,
+    RetryingClient,
+    backoff_delay,
+)
 
 
 class FlakyClient:
-    """Raises the given errors in order, then answers."""
+    """Raises the given errors in order, then answers. A None in the list
+    answers that one attempt, so one client can serve several calls."""
 
-    def __init__(self, errors: list[ModelError]):
+    def __init__(self, errors: list[ModelError | None]):
         self._errors = list(errors)
         self.attempts = 0
 
     def generate(self, messages, system=None, tools=None):
         self.attempts += 1
         if self._errors:
-            raise self._errors.pop(0)
+            error = self._errors.pop(0)
+            if error is not None:
+                raise error
         return ModelReply(text="ok")
 
 
@@ -126,3 +135,98 @@ def test_a_wait_of_a_few_minutes_is_retried_after_the_full_wait():
 
     assert waits == [120.0]
     assert inner.attempts == 2
+
+
+# --- Overload and the run's budget (decisions 74 and 76) ---
+
+
+def overloaded() -> ModelError:
+    return ModelError("High demand", status=503, retryable=True)
+
+
+def server_error() -> ModelError:
+    return ModelError("Internal error", status=500, retryable=True)
+
+
+def timed_out() -> ModelError:
+    return ModelError("Could not reach the model server: timed out", retryable=True)
+
+
+def test_an_overloaded_server_gets_longer_waits():
+    # Retries 2 to 11 seconds apart all failed on overloaded days.
+    inner = FlakyClient([overloaded(), overloaded(), overloaded()])
+    waits = []
+
+    RetryingClient(inner, sleep=waits.append).generate([Message("user", "hi")])
+
+    assert 15.0 <= waits[0] <= 22.5
+    assert 30.0 <= waits[1] <= 45.0
+    assert waits[2] == MAX_DELAY_SECONDS
+
+
+def test_the_longer_waits_are_only_for_overload():
+    # A timeout already took a minute, so its retry needs no extra wait.
+    for error in (server_error(), timed_out()):
+        waits = []
+        RetryingClient(FlakyClient([error]), sleep=waits.append).generate([Message("user", "hi")])
+        assert 2.0 <= waits[0] <= 3.0
+
+
+def test_backoff_from_the_overload_base_doubles_and_is_capped():
+    base = OVERLOADED_BASE_DELAY_SECONDS
+    assert 15.0 <= backoff_delay(1, base=base) <= 22.5
+    assert 30.0 <= backoff_delay(2, base=base) <= 45.0
+    assert backoff_delay(3, base=base) == MAX_DELAY_SECONDS
+
+
+def test_a_wait_that_fits_before_the_deadline_is_made(clock):
+    inner = FlakyClient([rate_limited(retry_after=7.0)])
+    waits = []
+    budget = RunBudget(time_limit_seconds=60, clock=clock)
+
+    RetryingClient(inner, sleep=waits.append, budget=budget).generate([Message("user", "hi")])
+
+    assert waits == [7.0]
+
+
+def test_a_wait_past_the_deadline_is_not_made(clock):
+    # Ten seconds are left and an overload wait is at least fifteen: the
+    # request after the wait would be refused anyway, so stop now.
+    inner = FlakyClient([overloaded()])
+    waits = []
+    budget = RunBudget(time_limit_seconds=10, clock=clock)
+
+    with pytest.raises(TimeLimitReached, match=r"would run out before the next retry \(after: HTTP 503\)"):
+        RetryingClient(inner, sleep=waits.append, budget=budget).generate([Message("user", "hi")])
+
+    assert waits == []
+    assert inner.attempts == 1
+
+
+def test_retries_stop_once_the_run_has_used_its_allowance():
+    # The allowance is shared by every call in the run: the first call
+    # uses both retries, so the second call's failure is not retried.
+    inner = FlakyClient([server_error(), server_error(), None, server_error()])
+    waits = []
+    client = RetryingClient(inner, sleep=waits.append, budget=RunBudget(max_retries=2))
+
+    assert client.generate([Message("user", "first")]).text == "ok"
+    with pytest.raises(ModelError, match="already used all 2 of its retries") as error_info:
+        client.generate([Message("user", "second")])
+
+    assert not error_info.value.retryable
+    assert len(waits) == 2
+    assert inner.attempts == 4
+
+
+def test_slow_down_answers_do_not_use_the_allowance():
+    # A 429 comes with the server's own wait and usually works next time.
+    inner = FlakyClient([rate_limited(retry_after=1.0), rate_limited(retry_after=1.0)])
+    budget = RunBudget(max_retries=0)
+
+    reply = RetryingClient(inner, sleep=lambda seconds: None, budget=budget).generate(
+        [Message("user", "hi")]
+    )
+
+    assert reply.text == "ok"
+    assert budget.retries_used == 0

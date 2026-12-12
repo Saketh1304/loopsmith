@@ -1,6 +1,7 @@
 import pytest
 
 from loopsmith.agent import Agent
+from loopsmith.budget import BudgetedClient, RunBudget
 from loopsmith.llm import Message, ModelError, ModelReply, ToolCall, Usage
 from loopsmith.llm.fake import FakeClient
 from loopsmith.subagent import MAX_ANSWER_CHARS, SUB_AGENT_SYSTEM_PROMPT, SubAgents
@@ -270,3 +271,31 @@ def test_the_research_tools_only_look(tmp_path):
 
     assert [tool.name for tool in tools] == ["list_files", "read_file"]
     assert not any(tool.needs_approval for tool in tools)
+
+
+def test_a_sub_agent_that_runs_out_of_time_ends_the_whole_run(clock):
+    # The sub-agent's tool uses up the run's minute. Its next request is
+    # refused, the main agent gets a tool error that says why, and the main
+    # agent's own next request is refused too, which ends the run.
+    inner = FakeClient([delegate("Where is median defined?"), ToolCall("look", {})])
+    client = BudgetedClient(inner, RunBudget(time_limit_seconds=60, clock=clock))
+
+    def slow_look(args):
+        clock.advance(60)
+        return FILE_TEXT
+
+    look = Tool("look", "look tool", {"type": "object"}, run=slow_look)
+    seen = []
+
+    result = Agent(
+        client,
+        tools=[SubAgents(client, [look]).tool()],
+        on_tool=lambda call, tool_result: seen.append(tool_result),
+    ).run("Fix the bug")
+
+    [delegate_result] = seen
+    assert delegate_result.is_error
+    assert "time limit ran out while the sub-agent was working" in delegate_result.content
+    assert result.out_of_time
+    assert result.steps == 1
+    assert len(inner.calls) == 2  # the main agent's first request and the sub-agent's

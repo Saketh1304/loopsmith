@@ -13,6 +13,7 @@ what happens.
 from dataclasses import dataclass
 from typing import Callable
 
+from loopsmith.budget import TimeLimitReached
 from loopsmith.context import (
     DEFAULT_CONTEXT_BUDGET,
     RECALLABLE_TOOLS,
@@ -68,10 +69,13 @@ SummaryObserver = Callable[[SummaryReport], None]
 class AgentResult:
     text: str
     steps: int
-    finished: bool  # False when the step limit stopped the run
+    finished: bool  # False when the step limit or the time limit stopped the run
     usage: Usage = Usage()  # total over every model call in the run
     # Input tokens of the last model call: how big the history had grown.
     context_tokens: int = 0
+    # True when the run's time limit stopped it (decision 75). A sub-agent
+    # reports this differently from running out of steps.
+    out_of_time: bool = False
 
 
 class Agent:
@@ -119,7 +123,21 @@ class Agent:
         summary = ""  # the latest summary of old history, if one was made
 
         for step in range(1, self._max_steps + 1):
-            reply = self._client.generate(messages, system=self._system, tools=specs)
+            try:
+                reply = self._client.generate(messages, system=self._system, tools=specs)
+            except TimeLimitReached as error:
+                # The run's time is up (decision 75). It ends like the step
+                # limit: a result, not an error, so the totals are kept and
+                # with --sandbox the work so far is still shown for review.
+                done = step - 1
+                return AgentResult(
+                    text=f"Stopped after {done} step{'' if done == 1 else 's'}: {error}.",
+                    steps=done,
+                    finished=False,
+                    usage=total,
+                    context_tokens=context_tokens,
+                    out_of_time=True,
+                )
             messages.append(reply.as_message())
 
             # Every call sends the whole history again, so the total grows
@@ -203,6 +221,10 @@ class Agent:
             reply = self._client.generate(
                 summary_request(task, summary, old), system=SUMMARY_SYSTEM_PROMPT
             )
+        except TimeLimitReached:
+            # Not a failed summary: the run is over. The next request is
+            # refused too, and the loop ends the run there.
+            return messages, summary, Usage()
         except ModelError as error:
             self._report_summary(SummaryReport(error=str(error)))
             return messages, summary, Usage()

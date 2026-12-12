@@ -4,16 +4,20 @@ Usage:
     loopsmith "what does this project do?"
     loopsmith "add a docstring to utils.py" --yes
     loopsmith "run the tests and fix what fails" --sandbox
+    loopsmith "run the tests and fix what fails" --sandbox --yes --time-limit 30
     loopsmith --list-models
 """
 
 import argparse
+import math
 import sys
+import time
 from pathlib import Path
 from typing import Callable
 
 from loopsmith import __version__
 from loopsmith.agent import DEFAULT_MAX_STEPS, Agent, AgentResult, Approver
+from loopsmith.budget import BudgetedClient, Clock, RunBudget
 from loopsmith.config import ConfigError, get_api_key, get_model_name, load_env_file
 from loopsmith.context import DEFAULT_CONTEXT_BUDGET, SummaryReport, TrimReport
 from loopsmith.llm import ModelClient, ModelError, ToolCall, ToolResult, Usage
@@ -74,6 +78,17 @@ def system_prompt(executor: Executor | None = None) -> str:
     )
 
 
+def positive_minutes(text: str) -> float:
+    """Read --time-limit: a number of minutes above zero, such as 30 or 0.5."""
+    try:
+        minutes = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' is not a number of minutes") from None
+    if not math.isfinite(minutes) or minutes <= 0:
+        raise argparse.ArgumentTypeError("the time limit must be a number of minutes above 0")
+    return minutes
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="loopsmith",
@@ -90,6 +105,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_STEPS,
         help=f"stop after this many model calls (default {DEFAULT_MAX_STEPS})",
+    )
+    parser.add_argument(
+        "--time-limit",
+        type=positive_minutes,
+        metavar="MINUTES",
+        help="stop the run after this many minutes, keeping the work so far "
+        "(no limit by default)",
     )
     parser.add_argument(
         "--context-budget",
@@ -389,12 +411,14 @@ def main(
     client: ModelClient | None = None,
     approve: Approver | None = None,
     confirm_apply: ApplyConfirmer | None = None,
+    clock: Clock | None = None,
 ) -> int:
     """Run the CLI. Returns the process exit code (0 means success).
 
-    `client`, `approve` and `confirm_apply` exist so tests can pass in a
-    fake model and scripted answers. In normal use all are None: a real
-    GeminiClient is created, and the user is asked on the terminal.
+    `client`, `approve`, `confirm_apply` and `clock` exist so tests can pass
+    in a fake model, scripted answers and a clock they move by hand. In
+    normal use all are None: a real GeminiClient is created, the user is
+    asked on the terminal, and time is the real time.
     """
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -416,8 +440,23 @@ def main(
                 print(name)
             return 0
 
+        # The run's budget starts now, so making the copy and starting the
+        # container count against the time limit too (decision 74).
+        budget = RunBudget(
+            time_limit_seconds=None if args.time_limit is None else args.time_limit * 60,
+            clock=clock or time.monotonic,
+        )
         if not injected:
-            client = RetryingClient(client, on_retry=print_retry)
+            client = RetryingClient(client, on_retry=print_retry, budget=budget)
+        # Outermost, and around an injected client too: every request of the
+        # run, the sub-agents' and the summaries' included, passes here.
+        client = BudgetedClient(client, budget)
+        if budget.time_limit_seconds is not None:
+            print(
+                f"  .. time limit: {budget.time_limit_text()}; the run stops there and "
+                "keeps the work so far",
+                file=sys.stderr,
+            )
         if approve is None:
             approve = approve_everything if args.yes else ask_on_terminal
 
@@ -443,7 +482,7 @@ def main(
                 )
                 agent = Agent(
                     client,
-                    tools=[*default_tools(workspace, executor), subagents.tool()],
+                    tools=[*default_tools(workspace, executor, budget), subagents.tool()],
                     system=system_prompt(executor),
                     max_steps=args.max_steps,
                     on_tool=print_tool_call,

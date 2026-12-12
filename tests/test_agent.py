@@ -1,4 +1,5 @@
 from loopsmith.agent import Agent
+from loopsmith.budget import BudgetedClient, RunBudget
 from loopsmith.context import SUMMARY_SYSTEM_PROMPT, SummaryReport, TrimReport
 from loopsmith.llm import Message, ModelError, ModelReply, ToolCall, ToolResult, Usage
 from loopsmith.llm.fake import FakeClient
@@ -584,3 +585,72 @@ def test_a_second_summary_builds_on_the_first_and_keeps_the_task_once():
     assert first_message.count("Fix the bug") == 1
     assert "Second summary." in first_message
     assert "First summary." not in first_message
+
+
+# --- The run's time limit (decision 75) ---
+
+
+def slow_tool(clock, name: str, seconds: float, result: str = "done") -> Tool:
+    """A tool that takes `seconds` of the fake clock's time to run."""
+
+    def run(args):
+        clock.advance(seconds)
+        return result
+
+    return make_tool(name, run)
+
+
+def test_the_time_limit_ends_the_run_like_the_step_limit(clock):
+    reply = ModelReply("", (ToolCall("slow", {}),), usage=Usage(100, 10))
+    inner = FakeClient([reply] * 5)
+    client = BudgetedClient(inner, RunBudget(time_limit_seconds=600, clock=clock))
+
+    result = Agent(client, tools=[slow_tool(clock, "slow", 400)]).run("Go")
+
+    # Requests at 0 and 400 seconds went out; the one at 800 was refused
+    # before it was sent. The run's totals are kept, as at the step limit.
+    assert result.text == "Stopped after 2 steps: the run's time limit of 10 minutes ran out."
+    assert result.steps == 2
+    assert not result.finished
+    assert result.out_of_time
+    assert result.usage == Usage(200, 20)
+    assert len(inner.calls) == 2
+
+
+def test_the_step_limit_is_not_reported_as_running_out_of_time():
+    client = FakeClient([ToolCall("echo", {"text": "again"})] * 3)
+
+    result = Agent(client, tools=[echo_tool()], max_steps=2).run("Loop")
+
+    assert not result.finished
+    assert not result.out_of_time
+
+
+def test_one_step_is_counted_in_the_singular(clock):
+    inner = FakeClient([ToolCall("slow", {})] * 2)
+    client = BudgetedClient(inner, RunBudget(time_limit_seconds=60, clock=clock))
+
+    result = Agent(client, tools=[slow_tool(clock, "slow", 60)]).run("Go")
+
+    assert result.text.startswith("Stopped after 1 step: ")
+
+
+def test_a_summary_due_when_time_runs_out_is_skipped_quietly(clock):
+    # Each tool turn takes 100 seconds and the limit is 450. The fifth turn
+    # ends at 500 seconds, just when a summary is due. It is not requested
+    # and not reported as a failed summary; the run ends at the next step.
+    inner = FakeClient(over_budget_script(ModelReply("A summary.")))
+    client = BudgetedClient(inner, RunBudget(time_limit_seconds=450, clock=clock))
+    seen = []
+
+    result = Agent(
+        client,
+        tools=[slow_tool(clock, "small", 100, result="y" * 900)],
+        context_budget=1_000,
+        on_summary=seen.append,
+    ).run("Fix the bug")
+
+    assert seen == []
+    assert len(inner.calls) == 5  # no summary request went out
+    assert result.out_of_time
+    assert result.steps == 5

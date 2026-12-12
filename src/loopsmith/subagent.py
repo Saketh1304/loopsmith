@@ -140,6 +140,13 @@ class SubAgents:
             raise ToolError(f"The sub-agent could not reach the model: {error}") from None
 
         self.usage = self.usage + result.usage
+        if result.out_of_time:
+            # The main agent gets this as a tool error, and its own next
+            # request is refused, which ends the run (decision 75).
+            raise ToolError(
+                "The run's time limit ran out while the sub-agent was working, "
+                "so it did not finish."
+            )
         if not result.finished:
             raise ToolError(
                 f"The sub-agent used all {self._max_steps} of its steps without "
