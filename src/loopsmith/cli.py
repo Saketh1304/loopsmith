@@ -33,8 +33,8 @@ from loopsmith.repo import (
     commit_message,
 )
 from loopsmith.sandbox import (
-    IMAGE_DESCRIPTION,
     SETUP_TIMEOUT_SECONDS,
+    SHIPPED_IMAGES,
     CommandTimedOut,
     DockerExecutor,
     Executor,
@@ -149,8 +149,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--sandbox-image",
-        help="a Docker image for --sandbox to use instead of loopsmith's own "
-        f"({IMAGE_DESCRIPTION}, built the first time it is needed)",
+        metavar="IMAGE",
+        help="the image --sandbox runs commands in: "
+        + ", ".join(f"'{image.name}' ({image.description})" for image in SHIPPED_IMAGES.values())
+        + ", loopsmith's own, each built the first time it is needed; or any other "
+        "Docker image by name (default: python)",
     )
     parser.add_argument(
         "--sandbox-network",
@@ -339,12 +342,15 @@ def make_executor(
     """
     if not args.sandbox:
         return LocalExecutor(root)
-    if args.sandbox_image:
+    if args.sandbox_image and args.sandbox_image not in SHIPPED_IMAGES:
         # Someone else's image: Docker downloads it if needed, and loopsmith
         # cannot say what is in it.
         image, description = args.sandbox_image, None
     else:
-        image, description = ensure_image(on_build=print_image_build), IMAGE_DESCRIPTION
+        # One of loopsmith's own, asked for by name (decision 85).
+        shipped = SHIPPED_IMAGES[args.sandbox_image or "python"]
+        image = ensure_image(on_build=print_image_build, image=shipped)
+        description = shipped.description
     executor = DockerExecutor(
         root,
         image=image,

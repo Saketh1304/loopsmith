@@ -28,6 +28,7 @@ from loopsmith.sandbox import (
     ensure_image,
 )
 from loopsmith.sandbox.docker import cpu_limit
+from loopsmith.sandbox.image import JAVA_IMAGE
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("LOOPSMITH_DOCKER_TESTS") != "1",
@@ -472,3 +473,46 @@ def test_setup_through_the_cli_leaves_its_files_out_of_the_review(
     assert "  not copied back: 1 file the setup command made or changed" in reviews[0].splitlines()
     assert (tmp_path / "stats.py").read_bytes() == b"fixed\n"
     assert not (tmp_path / "pkg.egg-info").exists()
+
+
+# --- The Java image (decision 85) ---
+# Built from java.Dockerfile on first use, which downloads about 245 MB once.
+# Nothing else is downloaded: the Maven project needs no plugins.
+
+MINIMAL_POM = b"""<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>demo</groupId><artifactId>demo</artifactId><version>1</version>
+  <packaging>pom</packaging>
+</project>
+"""
+
+
+@pytest.fixture(scope="session")
+def java_image():
+    return ensure_image(image=JAVA_IMAGE)
+
+
+def test_the_java_image_compiles_and_runs_java_with_the_network_off(tmp_path, java_image):
+    (tmp_path / "Hello.java").write_bytes(
+        b"class Hello { public static void main(String[] args) {"
+        b' System.out.println("hello " + Runtime.version().feature()); } }\n'
+    )
+    with open_box(tmp_path, java_image) as box:
+        ran = box.run("javac -d /tmp/classes Hello.java && java -cp /tmp/classes Hello", 120)
+        tools = box.run("mvn -v && git --version", 60)
+
+    assert ran.output.split() == ["hello", "21"]
+    assert "Apache Maven 3.9" in tools.output
+    assert "git version" in tools.output
+
+
+def test_maven_keeps_its_downloads_in_the_runs_home_volume(tmp_path, java_image):
+    # So what --setup downloads is still there for the agent, also for a
+    # user the image does not know, as on Linux CI.
+    (tmp_path / "pom.xml").write_bytes(MINIMAL_POM)
+    with open_box(tmp_path, java_image, keep_home=True) as box:
+        result = box.run("mvn -B -o -X validate", 120)
+
+    assert result.exit_code == 0
+    assert "Using local repository at /home/loopsmith/.m2/repository" in result.output
+    assert "BUILD SUCCESS" in result.output

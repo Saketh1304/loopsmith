@@ -1,14 +1,17 @@
-"""loopsmith's own sandbox image, built from a Dockerfile that ships inside
-the package, the first time it is needed (decisions 66 and 67).
+"""loopsmith's own sandbox images, built from Dockerfiles that ship inside
+the package, the first time each is needed (decisions 66, 67 and 85).
 
-`docker run` downloads a missing image from Docker Hub by itself, but this
-image exists nowhere online: it has to be built on this machine. Building
-needs the network once; every sandbox run after that starts offline.
+`docker run` downloads a missing image from Docker Hub by itself, but these
+images exist nowhere online: they have to be built on this machine.
+Building needs the network once; every sandbox run after that starts
+offline. There are two: Python, the default, and Java, asked for with
+`--sandbox-image java`.
 """
 
 import hashlib
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from typing import Callable
@@ -21,11 +24,31 @@ from loopsmith.sandbox.docker import (
     run_process,
 )
 
-DOCKERFILE = "python.Dockerfile"
-IMAGE_NAME = "loopsmith-sandbox"
+@dataclass(frozen=True)
+class ShippedImage:
+    """One of loopsmith's own images."""
 
-# Told to the model in the system prompt, so it knows what it can run.
-IMAGE_DESCRIPTION = "Python 3.12 with pytest and git"
+    name: str  # what --sandbox-image calls it
+    dockerfile: str  # the file shipped in loopsmith.sandbox
+    repository: str  # the image's name, before the tag
+    description: str  # told to the model, so it knows what it can run
+
+
+PYTHON_IMAGE = ShippedImage(
+    "python", "python.Dockerfile", "loopsmith-sandbox", "Python 3.12 with pytest and git"
+)
+JAVA_IMAGE = ShippedImage(
+    "java",
+    "java.Dockerfile",
+    "loopsmith-sandbox-java",
+    "Eclipse Temurin Java 21 with Maven 3.9 and git",
+)
+SHIPPED_IMAGES = {image.name: image for image in (PYTHON_IMAGE, JAVA_IMAGE)}
+
+# The default image's details, by their earlier names.
+DOCKERFILE = PYTHON_IMAGE.dockerfile
+IMAGE_NAME = PYTHON_IMAGE.repository
+IMAGE_DESCRIPTION = PYTHON_IMAGE.description
 
 CHECK_TIMEOUT_SECONDS = 60
 # The first build downloads the base image and the packages.
@@ -40,17 +63,18 @@ ERROR_TAIL_CHARS = 1_500
 BuildObserver = Callable[[str], None]
 
 
-def dockerfile_text() -> str:
-    """The Dockerfile that ships inside the package.
+def dockerfile_text(image: ShippedImage = PYTHON_IMAGE) -> str:
+    """The image's Dockerfile, which ships inside the package.
 
     importlib.resources finds a file that belongs to a package wherever the
     package is installed, a bit like getResourceAsStream in Java.
     """
-    return resources.files("loopsmith.sandbox").joinpath(DOCKERFILE).read_text(encoding="utf-8")
+    files = resources.files("loopsmith.sandbox")
+    return files.joinpath(image.dockerfile).read_text(encoding="utf-8")
 
 
-def image_tag(dockerfile: str) -> str:
-    """The image's name plus a fingerprint of the Dockerfile.
+def image_tag(dockerfile: str, repository: str = IMAGE_NAME) -> str:
+    """The image's name plus a fingerprint of its Dockerfile.
 
     Any change to the Dockerfile gives a new tag, so the next run builds a
     fresh image instead of using a stale one. Line endings are evened out
@@ -58,20 +82,22 @@ def image_tag(dockerfile: str) -> str:
     both must give the same tag.
     """
     fingerprint = hashlib.sha256(_with_unix_line_endings(dockerfile).encode("utf-8"))
-    return f"{IMAGE_NAME}:{fingerprint.hexdigest()[:12]}"
+    return f"{repository}:{fingerprint.hexdigest()[:12]}"
 
 
 def ensure_image(
     run_process: ProcessRunner = run_process,
     on_build: BuildObserver | None = None,
+    image: ShippedImage = PYTHON_IMAGE,
 ) -> str:
-    """Make sure loopsmith's image exists on this machine, building it if not.
+    """Make sure one of loopsmith's images exists on this machine, building
+    it if not.
 
     Returns the image's tag. Raises SandboxError if Docker cannot check or
     build it.
     """
-    dockerfile = dockerfile_text()
-    tag = image_tag(dockerfile)
+    dockerfile = dockerfile_text(image)
+    tag = image_tag(dockerfile, image.repository)
     try:
         code, _ = run_process(["docker", "image", "inspect", tag], CHECK_TIMEOUT_SECONDS)
         if code == 0:

@@ -15,6 +15,9 @@ from loopsmith.sandbox.docker import LABEL
 from loopsmith.sandbox.image import (
     ERROR_TAIL_CHARS,
     IMAGE_NAME,
+    JAVA_IMAGE,
+    PYTHON_IMAGE,
+    SHIPPED_IMAGES,
     dockerfile_text,
     ensure_image,
     image_tag,
@@ -55,6 +58,25 @@ def test_the_dockerfile_ships_with_loopsmith():
     assert "FROM python:3.12-slim" in text
     assert "apt-get install -y --no-install-recommends git" in text
     assert "pip install --no-cache-dir pytest==9.2.0" in text
+
+
+def test_the_java_dockerfile_ships_with_loopsmith():
+    # Decision 85. Each line here was checked by hand in the built image.
+    text = dockerfile_text(JAVA_IMAGE)
+
+    assert "FROM maven:3.9-eclipse-temurin-21" in text
+    assert "apt-get install -y --no-install-recommends git" in text
+    # Maven's downloads go under HOME, which is the run's volume with --setup.
+    assert "<localRepository>${env.HOME}/.m2/repository</localRepository>" in text
+    # The base image's MAVEN_CONFIG would break ./mvnw, and its start-up
+    # script would write into the read-only image.
+    assert "ENV MAVEN_CONFIG=" in text
+    assert "ENTRYPOINT []" in text
+
+
+def test_loopsmith_ships_a_python_and_a_java_image():
+    assert SHIPPED_IMAGES == {"python": PYTHON_IMAGE, "java": JAVA_IMAGE}
+    assert PYTHON_IMAGE.repository == IMAGE_NAME  # its tags are unchanged
 
 
 def test_the_dockerfile_is_declared_as_package_data():
@@ -111,6 +133,16 @@ def test_a_missing_image_is_built_from_the_shipped_dockerfile():
     assert b"\r\n" not in docker.built_dockerfile
     # The build folder was temporary.
     assert not docker.build_folder.exists()
+
+
+def test_the_java_image_is_built_from_its_own_dockerfile_under_its_own_name():
+    docker = FakeDocker()
+
+    tag = ensure_image(docker, image=JAVA_IMAGE)
+
+    assert tag == image_tag(dockerfile_text(JAVA_IMAGE), "loopsmith-sandbox-java")
+    assert tag.startswith("loopsmith-sandbox-java:")
+    assert docker.built_dockerfile == dockerfile_text(JAVA_IMAGE).replace("\r\n", "\n").encode()
 
 
 def test_a_failed_build_is_a_clear_error_with_the_end_of_dockers_output():

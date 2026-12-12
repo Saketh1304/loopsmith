@@ -27,6 +27,7 @@ from loopsmith.sandbox import (
     SandboxError,
     current_user,
 )
+from loopsmith.sandbox.image import JAVA_IMAGE, PYTHON_IMAGE
 from loopsmith.sandbox.docker import (
     LABEL,
     MEMORY_LIMIT,
@@ -775,16 +776,19 @@ class FakeImageBuilder:
 
     def __init__(self):
         self.calls = 0
+        self.asked_for: list[str] = []  # which of loopsmith's images, by name
         self.needs_build = False  # when True, it reports a first-time build
         self.error: SandboxError | None = None
 
-    def __call__(self, on_build=None):
+    def __call__(self, on_build=None, image=PYTHON_IMAGE):
         self.calls += 1
+        self.asked_for.append(image.name)
         if self.error is not None:
             raise self.error
+        tag = LOOPSMITH_IMAGE if image is PYTHON_IMAGE else f"{image.repository}:fake"
         if self.needs_build and on_build is not None:
-            on_build(LOOPSMITH_IMAGE)
-        return LOOPSMITH_IMAGE
+            on_build(tag)
+        return tag
 
 
 @pytest.fixture
@@ -882,6 +886,26 @@ def test_the_sandbox_image_can_be_chosen_on_the_command_line(fake_sandbox):
     # about what is inside it.
     assert fake_sandbox.images.calls == 0
     assert box.image_description is None
+
+
+def test_java_names_loopsmiths_own_java_image(fake_sandbox, capsys):
+    # Decision 85: asked for by name, built on first use like the default.
+    fake_sandbox.images.needs_build = True
+
+    main(["hi", "--sandbox", "--sandbox-image", "java"], client=FakeClient(["Hi."]))
+
+    box = fake_sandbox.made[0]
+    assert fake_sandbox.images.asked_for == ["java"]
+    assert box.image == "loopsmith-sandbox-java:fake"
+    assert box.image_description == JAVA_IMAGE.description
+    assert "building the sandbox image loopsmith-sandbox-java:fake" in capsys.readouterr().err
+
+
+def test_python_names_loopsmiths_own_python_image(fake_sandbox):
+    main(["hi", "--sandbox", "--sandbox-image", "python"], client=FakeClient(["Hi."]))
+
+    assert fake_sandbox.images.asked_for == ["python"]
+    assert fake_sandbox.made[0].image == LOOPSMITH_IMAGE
 
 
 # --- The agent works on a copy (decision 68) ---
