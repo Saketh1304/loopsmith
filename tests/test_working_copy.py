@@ -15,7 +15,9 @@ from loopsmith.sandbox.working_copy import (
     MAX_DIFF_LINES_PER_FILE,
     ApplyReport,
     Changes,
+    SetupWrites,
     WorkingCopy,
+    file_fingerprints,
 )
 from loopsmith.tools import Workspace
 
@@ -193,6 +195,53 @@ def test_a_project_file_replaced_by_a_link_is_left_alone(copy, project, unopenab
     assert changes.links == ("notes.txt",)
     assert changes.deleted == ()
     assert (project / "notes.txt").read_bytes() == b"untracked notes\n"
+
+
+# --- What the setup command wrote (decision 84) ---
+
+
+def test_setup_writes_are_the_paths_that_changed_with_their_new_state():
+    before = {"same.py": "1", "changed.py": "2", "deleted.py": "3"}
+    after = {"same.py": "1", "changed.py": "9", "added.py": "4"}
+
+    writes = SetupWrites.between(before, after)
+
+    assert writes.after == {"changed.py": "9", "deleted.py": None, "added.py": "4"}
+
+
+def test_what_setup_made_changed_or_deleted_is_not_the_agents_work(copy, project):
+    before = file_fingerprints(copy.root)
+    (copy.root / "pkg.egg-info").mkdir()
+    (copy.root / "pkg.egg-info" / "PKG-INFO").write_bytes(b"Name: pkg\n")
+    (copy.root / "notes.txt").write_bytes(b"rewritten by setup\n")
+    (copy.root / "docs" / "guide.md").unlink()
+    copy.setup_writes = SetupWrites.between(before, file_fingerprints(copy.root))
+    (copy.root / "stats.py").write_bytes(b"the agent's fix\n")
+
+    changes = copy.changes()
+    review = copy.review(changes)
+    copy.apply(changes)
+
+    assert changes.modified == ("stats.py",)
+    assert changes.added == ()
+    assert changes.deleted == ()
+    assert changes.setup == ("docs/guide.md", "notes.txt", "pkg.egg-info/PKG-INFO")
+    assert "  not copied back: 3 files the setup command made or changed" in review.splitlines()
+    assert (project / "notes.txt").read_bytes() == b"untracked notes\n"
+    assert (project / "docs" / "guide.md").read_bytes() == b"# Guide\n"
+    assert not (project / "pkg.egg-info").exists()
+
+
+def test_a_setup_file_the_agent_changed_again_is_the_agents_work(copy, project):
+    before = file_fingerprints(copy.root)
+    (copy.root / "notes.txt").write_bytes(b"rewritten by setup\n")
+    copy.setup_writes = SetupWrites.between(before, file_fingerprints(copy.root))
+    (copy.root / "notes.txt").write_bytes(b"then fixed by the agent\n")
+
+    changes = copy.changes()
+
+    assert changes.modified == ("notes.txt",)
+    assert changes.setup == ()
 
 
 # --- The review ---

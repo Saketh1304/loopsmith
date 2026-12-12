@@ -23,6 +23,7 @@ from loopsmith.repo import (
     remove_tree,
     run_git,
 )
+from loopsmith.sandbox.working_copy import SetupWrites, file_fingerprints
 
 
 def git_out(repo: Path, *args: str) -> str:
@@ -306,6 +307,57 @@ def test_removing_gets_past_a_folder_it_cannot_open(tmp_path, monkeypatch):
     remove_tree(root)
 
     assert not root.exists()
+
+
+# --- What the setup command wrote (decision 84) ---
+
+
+def run_fake_setup(clone, make_changes) -> None:
+    """Record what `make_changes` does to the clone as the setup's work."""
+    before = file_fingerprints(clone.root)
+    make_changes()
+    clone.setup_writes = SetupWrites.between(before, file_fingerprints(clone.root))
+
+
+def test_what_setup_made_or_changed_stays_out_of_the_commit(clone):
+    def setup():
+        (clone.root / "pkg.egg-info").mkdir()
+        (clone.root / "pkg.egg-info" / "PKG-INFO").write_bytes(b"Name: pkg\n")
+        (clone.root / "README.md").write_bytes(b"# rewritten by setup\n")
+
+    run_fake_setup(clone, setup)
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+
+    committed = clone.commit("loopsmith/t-1", "msg")
+
+    assert committed.files == ("M  stats.py",)
+    assert committed.setup == ("README.md", "pkg.egg-info/PKG-INFO")
+    left = git_out(clone.root, "status", "--porcelain", "--untracked-files=all")
+    assert left == "M README.md\n?? pkg.egg-info/PKG-INFO"  # git_out strips the first space
+    assert not (clone.root / ".git" / "loopsmith-pathspecs").exists()
+
+
+def test_nothing_but_setups_work_means_no_commit(clone):
+    run_fake_setup(clone, lambda: (clone.root / "README.md").write_bytes(b"# by setup\n"))
+
+    assert clone.commit("loopsmith/t-1", "msg") is None
+
+
+def test_any_number_of_paths_can_be_left_out(clone):
+    # 300 long paths as pathspecs would pass the 32,767 characters a Windows
+    # command line holds; in a file they always fit (decision 84).
+    def setup():
+        (clone.root / "generated").mkdir()
+        for number in range(300):
+            (clone.root / "generated" / f"{number:03d}-{'x' * 80}.txt").write_bytes(b"x\n")
+
+    run_fake_setup(clone, setup)
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+
+    committed = clone.commit("loopsmith/t-1", "msg")
+
+    assert committed.files == ("M  stats.py",)
+    assert len(committed.setup) == 300
 
 
 # --- Names and messages ---

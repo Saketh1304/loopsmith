@@ -6,6 +6,7 @@ Usage:
     loopsmith "run the tests and fix what fails" --sandbox
     loopsmith "run the tests and fix what fails" --sandbox --yes --time-limit 30
     loopsmith "fix the failing test" --repo owner/name --yes --time-limit 30
+    loopsmith "fix the failing test" --repo owner/name --setup "pip install -e ." --yes
     loopsmith --list-models
 """
 
@@ -18,7 +19,7 @@ from typing import Callable
 
 from loopsmith import __version__
 from loopsmith.agent import DEFAULT_MAX_STEPS, Agent, AgentResult, Approver
-from loopsmith.budget import BudgetedClient, Clock, RunBudget
+from loopsmith.budget import BudgetedClient, Clock, RunBudget, describe_seconds
 from loopsmith.config import ConfigError, get_api_key, get_model_name, load_env_file
 from loopsmith.context import DEFAULT_CONTEXT_BUDGET, SummaryReport, TrimReport
 from loopsmith.llm import ModelClient, ModelError, ToolCall, ToolResult, Usage
@@ -33,16 +34,22 @@ from loopsmith.repo import (
 )
 from loopsmith.sandbox import (
     IMAGE_DESCRIPTION,
+    SETUP_TIMEOUT_SECONDS,
+    CommandTimedOut,
     DockerExecutor,
     Executor,
     LocalExecutor,
     SandboxError,
+    SetupError,
+    SetupWrites,
     WorkingCopy,
     current_user,
     ensure_image,
+    file_fingerprints,
 )
 from loopsmith.subagent import SubAgents
 from loopsmith.tools import Workspace, default_tools, research_tools
+from loopsmith.tools.shell import MIN_COMMAND_SECONDS
 
 
 def system_prompt(executor: Executor | None = None) -> str:
@@ -149,6 +156,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--sandbox-network",
         action="store_true",
         help="with --sandbox, let commands use the network (off by default)",
+    )
+    parser.add_argument(
+        "--setup",
+        metavar="COMMAND",
+        help="with --sandbox, run this command first, in a container of its own with "
+        "the network on, to install what the project needs; the agent's container "
+        f"has no network as usual (at most {describe_seconds(SETUP_TIMEOUT_SECONDS)})",
     )
     parser.add_argument(
         "--repo",
@@ -307,12 +321,21 @@ def print_image_build(tag: str) -> None:
     )
 
 
-def make_executor(args: argparse.Namespace, root: Path, git_dir: Path) -> Executor:
+def make_executor(
+    args: argparse.Namespace,
+    root: Path,
+    git_dir: Path,
+    budget: RunBudget | None = None,
+    work: "WorkingCopy | Clone | None" = None,
+    clock: Clock = time.monotonic,
+) -> Executor:
     """Where run_command's commands run: this machine, or with --sandbox a
-    Docker container, started here. Raises SandboxError if it cannot start.
+    Docker container, started here after any --setup. Raises SandboxError
+    if it cannot start, SetupError if the setup command fails.
 
     `root` is the folder commands work in: the project, or with --sandbox
-    its working copy. `git_dir` is the project's own history.
+    its working copy. `git_dir` is the project's own history. `work` is the
+    copy or clone, told what setup changed in it.
     """
     if not args.sandbox:
         return LocalExecutor(root)
@@ -322,8 +345,6 @@ def make_executor(args: argparse.Namespace, root: Path, git_dir: Path) -> Execut
         image, description = args.sandbox_image, None
     else:
         image, description = ensure_image(on_build=print_image_build), IMAGE_DESCRIPTION
-    network = "with network" if args.sandbox_network else "no network"
-    print(f"  .. starting the sandbox container ({image}, {network})", file=sys.stderr)
     executor = DockerExecutor(
         root,
         image=image,
@@ -331,9 +352,81 @@ def make_executor(args: argparse.Namespace, root: Path, git_dir: Path) -> Execut
         network=args.sandbox_network,
         image_description=description,
         git_dir=git_dir,
+        keep_home=args.setup is not None,
     )
+    if args.setup is not None:
+        run_setup(executor, args.setup, root, budget or RunBudget(), work, clock)
+    network = "with network" if args.sandbox_network else "no network"
+    print(f"  .. starting the sandbox container ({image}, {network})", file=sys.stderr)
     executor.start()
     return executor
+
+
+# How much of a failed setup command's output is shown.
+SETUP_OUTPUT_LINES = 20
+
+
+def run_setup(
+    executor: DockerExecutor,
+    command: str,
+    root: Path,
+    budget: RunBudget,
+    work: "WorkingCopy | Clone | None",
+    clock: Clock,
+) -> None:
+    """Run --setup before the agent's container starts (decision 82).
+
+    What it changed in the copy or clone is recorded on `work`, so the review
+    and the commit can leave it out (decision 84). When it fails or runs out
+    of time, the sandbox is cleaned up and SetupError raised: the run ends
+    before any model call.
+    """
+    timeout = SETUP_TIMEOUT_SECONDS
+    left = budget.time_left()
+    if left is not None:
+        timeout = min(timeout, int(left))
+    if timeout < MIN_COMMAND_SECONDS:
+        raise SetupError("The run's time limit leaves too little time for the setup command.")
+    print(
+        f"  .. setup, with the network on (at most {describe_seconds(timeout)}): {command}",
+        file=sys.stderr,
+    )
+    before = file_fingerprints(root)
+    started = clock()
+    try:
+        result = executor.run_setup(command, timeout)
+    except CommandTimedOut:
+        executor.stop()
+        raise SetupError(
+            f"The setup command did not finish within {describe_seconds(timeout)}, "
+            "so the agent did not start."
+        ) from None
+    except SandboxError:
+        executor.stop()
+        raise
+    finally:
+        # Even after a failure: what a failed setup left is not the agent's
+        # work either, and the clean-up at the end must leave it out.
+        if work is not None:
+            work.setup_writes = SetupWrites.between(before, file_fingerprints(root))
+    took = describe_seconds(round(clock() - started))
+    if result.exit_code != 0:
+        executor.stop()
+        raise SetupError(
+            f"The setup command failed with exit code {result.exit_code} after {took}, "
+            f"so the agent did not start. The end of its output:\n{last_lines(result.output)}"
+        )
+    print(f"  .. setup finished in {took}", file=sys.stderr)
+
+
+def last_lines(text: str, count: int = SETUP_OUTPUT_LINES) -> str:
+    """The last `count` lines, saying how many earlier ones are left out."""
+    lines = text.rstrip().splitlines()
+    if not lines:
+        return "(no output)"
+    if len(lines) <= count:
+        return "\n".join(lines)
+    return "\n".join([f"[... {len(lines) - count} earlier lines]", *lines[-count:]])
 
 
 def short_list(names: tuple[str, ...], limit: int = 5) -> str:
@@ -471,6 +564,13 @@ def finish_clone(clone: Clone, task: str, result: AgentResult | None) -> None:
         print(f"       {line}", file=sys.stderr)
     if committed.links:
         print(f"  .. not committed (links): {short_list(committed.links)}", file=sys.stderr)
+    if committed.setup:
+        count = len(committed.setup)
+        noun = "file" if count == 1 else "files"
+        print(
+            f"  .. not committed: {count} {noun} the setup command made or changed",
+            file=sys.stderr,
+        )
     print(
         f'  .. the clone is in {clone.root}; see the commit with: git -C "{clone.root}" show',
         file=sys.stderr,
@@ -516,10 +616,12 @@ def main(
         # Someone else's repository means someone else's code: its commands
         # never run directly on this machine (decision 78).
         args.sandbox = True
-    if not args.sandbox and (args.sandbox_image or args.sandbox_network):
+    if not args.sandbox and (args.sandbox_image or args.sandbox_network or args.setup):
         # Silently ignoring these would let someone think commands are
         # sandboxed when they run on this machine.
-        parser.error("--sandbox-image and --sandbox-network only work with --sandbox")
+        parser.error("--sandbox-image, --sandbox-network and --setup only work with --sandbox")
+    if args.setup is not None and not args.setup.strip():
+        parser.error("--setup needs a command, such as --setup \"pip install -e .\"")
 
     load_env_file()
     try:
@@ -568,9 +670,17 @@ def main(
         finished = False
         try:
             workspace = Workspace(root)
-            # Started before the first model call, so a Docker problem costs
-            # no requests. Stopped in `finally`, whatever happens in the run.
-            executor = make_executor(args, workspace.root, git_dir=git_dir)
+            # Started before the first model call, so a Docker problem or a
+            # failed setup costs no requests. Stopped in `finally`, whatever
+            # happens in the run.
+            executor = make_executor(
+                args,
+                workspace.root,
+                git_dir=git_dir,
+                budget=budget,
+                work=clone if clone is not None else copy,
+                clock=clock or time.monotonic,
+            )
             try:
                 subagents = SubAgents(
                     client,

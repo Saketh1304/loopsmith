@@ -26,6 +26,7 @@ from typing import Callable
 
 from loopsmith.config import API_KEY_VAR
 from loopsmith.links import walk
+from loopsmith.sandbox.working_copy import SetupWrites
 from loopsmith.secret_files import SKIPPED_FOLDERS
 
 # The commits are by loopsmith, not by the person who ran it, who did not
@@ -171,6 +172,9 @@ class CommitResult:
     # container, and on Windows git cannot even read one made there
     # (decision 81).
     links: tuple[str, ...] = ()
+    # Files the setup command made or changed and the agent left alone:
+    # left out too, as the setup's work (decision 84).
+    setup: tuple[str, ...] = ()
 
 
 class Clone:
@@ -181,6 +185,8 @@ class Clone:
         self.root = root
         self.base_branch = base_branch  # the branch the clone started on
         self._run_git = run_git
+        # With --setup: what the setup command changed in the clone.
+        self.setup_writes: SetupWrites | None = None
 
     @classmethod
     def create(
@@ -257,17 +263,15 @@ class Clone:
 
     def commit(self, branch: str, message: str) -> CommitResult | None:
         """Commit every change on a new branch (decision 79), except links
-        (decision 81).
+        (decision 81) and what the setup command left (decision 84).
 
         Returns None when nothing changed, and then no branch is made.
         """
         links = tuple(sorted(relative for relative, _, link in walk(self.root) if link))
-        # A pathspec names the paths a git command works on. Each link gets
-        # one that leaves out exactly that path: "exclude" leaves it out,
-        # "literal" reads characters such as * as themselves, and "top"
-        # counts the path from the top of the clone.
-        excluded = [f":(top,exclude,literal){relative}" for relative in links]
-        self._git("add", "--all", "--", ".", *excluded)
+        from_setup: tuple[str, ...] = ()
+        if self.setup_writes is not None:
+            from_setup = tuple(sorted(self.setup_writes.untouched(self.root)))
+        self._add_all_except(links + from_setup)
         code, _ = self._run("diff", "--cached", "--quiet")
         if code == 0:
             return None  # exit code 0: nothing staged, nothing changed
@@ -285,7 +289,27 @@ class Clone:
         commit = self._git("rev-parse", "--short", "HEAD")
         listed = self._git("show", "--name-status", "--format=", "HEAD")
         files = tuple(line.replace("\t", "  ", 1) for line in listed.splitlines() if line)
-        return CommitResult(branch, commit, files, links)
+        return CommitResult(branch, commit, files, links, from_setup)
+
+    def _add_all_except(self, paths: tuple[str, ...]) -> None:
+        """`git add --all`, leaving out exactly these paths.
+
+        A pathspec names the paths a git command works on. Each path left out
+        gets one: "exclude" leaves it out, "literal" reads characters such as
+        * as themselves, and "top" counts the path from the top of the clone.
+        They reach git in a file, so no number of them can make the command
+        line too long (decision 84).
+        """
+        if not paths:
+            self._git("add", "--all")
+            return
+        specs = [".", *(f":(top,exclude,literal){path}" for path in paths)]
+        listing = self.root / ".git" / "loopsmith-pathspecs"
+        listing.write_bytes("\0".join(specs).encode("utf-8") + b"\0")
+        try:
+            self._git("add", "--all", f"--pathspec-from-file={listing}", "--pathspec-file-nul")
+        finally:
+            listing.unlink(missing_ok=True)
 
     def remove(self) -> None:
         remove_tree(self.root)

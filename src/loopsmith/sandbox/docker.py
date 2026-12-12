@@ -7,6 +7,12 @@ key, the project's secrets files (.env) look empty inside it, and its
 git history (.git) is read-only, so commands can neither read the
 secrets nor destroy the history.
 
+With --setup, a setup command runs first in a container of its own, the
+same but with the network on, and the agent's container starts after it
+without a network (decision 82). The home folder is then a Docker volume
+both containers share, so what setup installs there stays for the run
+(decision 83).
+
 Docker is driven through its command-line tool, `docker`, so loopsmith
 still needs no Python packages. The function that runs `docker` is
 injected, so tests can check the exact commands without Docker.
@@ -37,6 +43,18 @@ LABEL = "loopsmith.sandbox"
 # Starting may include downloading the image the first time.
 START_TIMEOUT_SECONDS = 300
 STOP_TIMEOUT_SECONDS = 60
+
+# --- Setup (decisions 82 and 83) ---
+
+# The longest a setup command may run, unless the run's time limit leaves
+# less. Installing a big project's dependencies can take minutes.
+SETUP_TIMEOUT_SECONDS = 600
+
+# With setup, the home folder is a Docker volume that lasts the whole run,
+# so what setup installs there (pip's user installs, Maven's ~/.m2, npm's
+# cache) is still there for the agent's commands. Without setup, the home
+# folder is /tmp, which a replaced container starts again empty.
+HOME_FOLDER = "/home/loopsmith"
 
 # --- Limits (decision 54) ---
 
@@ -102,6 +120,12 @@ class SandboxError(Exception):
     or refused. The run cannot go on safely without it."""
 
 
+class SetupError(SandboxError):
+    """The setup command failed or ran out of time. The run stops before
+    the agent starts, so no model call is spent on a project that is not
+    ready (decision 82)."""
+
+
 class DockerExecutor:
     def __init__(
         self,
@@ -112,6 +136,7 @@ class DockerExecutor:
         network: bool = False,
         image_description: str | None = None,
         git_dir: Path | None = None,
+        keep_home: bool = False,
     ):
         self._root = root
         # The git history to show inside, read-only. It is the project's own
@@ -133,6 +158,11 @@ class DockerExecutor:
         # An empty file on this machine, mounted over each secrets file
         # while a container runs (decision 56).
         self._empty_file: Path | None = None
+        # With setup: the Docker volume that is the home folder, made when
+        # first needed and kept until stop(), across replaced containers.
+        self._keep_home = keep_home
+        self.home_volume: str | None = None
+        self.setup_command: str | None = None  # once it has run
 
     @property
     def where(self) -> str:
@@ -148,12 +178,22 @@ class DockerExecutor:
             # Without this, the model may run `git diff` to check its work and
             # get 7,000 characters of git's usage text back (decision 71).
             git = "There is no git history, so git commands such as git diff fail"
-        return (
+        writable = "the project folder and /tmp"
+        if self._keep_home:
+            writable = f"the project folder, /tmp and the home folder ({HOME_FOLDER})"
+        text = (
             f"inside a Linux container ({image}) through sh. "
             f"It has {network}, at most {MEMORY_LIMIT_TEXT} of memory, and only "
-            f"the project folder and /tmp can be written to. {git}, and .env "
-            "files look empty"
+            f"{writable} can be written to. {git}, and .env files look empty"
         )
+        if self.setup_command is not None:
+            # So the model does not spend steps trying to install what is
+            # already there (decision 82).
+            text += (
+                f". Before you started, the setup command `{self.setup_command}` "
+                "ran here with the network on, so what it installs is in place"
+            )
+        return text
 
     def _shows_git_history(self) -> bool:
         """Whether the container gets a .git folder. The mounts and the text
@@ -194,18 +234,16 @@ class DockerExecutor:
 
     # --- Starting and stopping ---
 
-    def start(self) -> None:
-        """Start the container. Raises SandboxError if Docker cannot."""
-        name = f"loopsmith-{uuid.uuid4().hex[:12]}"
+    def _container_args(self, name: str, network: bool) -> list[str]:
+        """What every container of the run gets, the setup one included: the
+        same folders, limits and hardening. Only the network differs."""
         args = [
-            "docker", "run",
-            "--detach",              # start it and return at once
             "--init",                # a tiny init process that cleans up finished processes
             "--name", name,
             "--label", LABEL,
             *self._mounts(),
             "--workdir", CONTAINER_WORKDIR,
-            "--env", "HOME=/tmp",    # a writable home folder for any user
+            *self._home(),
             # Limits: memory (the same figure for memory-swap means no swap
             # on top), CPUs, and processes.
             "--memory", MEMORY_LIMIT,
@@ -219,43 +257,119 @@ class DockerExecutor:
             "--read-only",
             "--tmpfs", TMP_MOUNT,
         ]  # fmt: skip
-        if not self._network:
+        if not network:
             args += ["--network", "none"]  # only the container's own loopback
         if self._user is not None:
             args += ["--user", self._user]
+        return args
+
+    def _home(self) -> list[str]:
+        """The home folder: the run's volume when there is one (decision 83),
+        else /tmp, which any user can write to."""
+        if self.home_volume is None:
+            return ["--env", "HOME=/tmp"]
+        return ["--volume", f"{self.home_volume}:{HOME_FOLDER}", "--env", f"HOME={HOME_FOLDER}"]
+
+    def _docker(self, args: list[str], timeout_seconds: int, doing: str) -> str:
+        """Run one docker command and return its output. Raises SandboxError
+        if it fails; `doing` says what for, as in "start the container"."""
+        try:
+            code, output = self._run_process(args, timeout_seconds)
+        except FileNotFoundError:
+            raise SandboxError(DOCKER_MISSING_MESSAGE) from None
+        except subprocess.TimeoutExpired:
+            raise SandboxError(
+                f"Docker did not {doing} within {timeout_seconds} seconds. "
+                "Check that Docker Desktop is running."
+            ) from None
+        if code != 0:
+            raise SandboxError(
+                f"Docker could not {doing}. Check that Docker Desktop is running. "
+                f"Docker said: {output.strip()}"
+            )
+        return output
+
+    def _make_home(self) -> None:
+        """Make the run's home volume, the first time it is needed."""
+        if not self._keep_home or self.home_volume is not None:
+            return
+        name = f"loopsmith-home-{uuid.uuid4().hex[:12]}"
+        create = ["docker", "volume", "create", "--label", LABEL, name]
+        self._docker(create, START_TIMEOUT_SECONDS, "make the home folder")
+        self.home_volume = name
+        if self._user is not None:
+            # A new volume belongs to root, so the container's own user could
+            # not write to it. Root opens it to every user, like /tmp; that
+            # needs no special powers, because root owns it.
+            opener = [
+                "docker", "run", "--rm", "--label", LABEL, "--network", "none",
+                "--cap-drop", "ALL", "--user", "0:0", *self._home(),
+                self._image, "chmod", "1777", HOME_FOLDER,
+            ]  # fmt: skip
+            self._docker(opener, START_TIMEOUT_SECONDS, "open the home folder to its user")
+
+    def start(self) -> None:
+        """Start the agent's container. Raises SandboxError if Docker cannot."""
+        self._make_home()
+        name = f"loopsmith-{uuid.uuid4().hex[:12]}"
+        args = ["docker", "run", "--detach", *self._container_args(name, self._network)]
         # Keep the container alive doing nothing; commands arrive by exec.
         args += [self._image, "sleep", "infinity"]
-
         try:
-            code, output = self._run_process(args, START_TIMEOUT_SECONDS)
+            self._docker(args, START_TIMEOUT_SECONDS, "start the container")
+        except SandboxError:
+            self._remove_empty_file()  # no container will use it
+            raise
+        self.container = name
+
+    def run_setup(self, command: str, timeout_seconds: int) -> CommandResult:
+        """Run the setup command, before the agent's container starts
+        (decision 82): in a container of its own, like the agent's but with
+        the network on, removed when the command ends. What it installs in
+        the home folder stays there for the agent's commands.
+
+        Raises CommandTimedOut when the time runs out, and SandboxError when
+        Docker cannot run it.
+        """
+        self._make_home()
+        name = f"loopsmith-setup-{uuid.uuid4().hex[:12]}"
+        args = ["docker", "run", "--rm", *self._container_args(name, network=True)]
+        args += [self._image, "sh", "-c", command]
+        try:
+            code, output = self._run_process(args, timeout_seconds)
         except FileNotFoundError:
-            error = SandboxError(DOCKER_MISSING_MESSAGE)
+            raise SandboxError(DOCKER_MISSING_MESSAGE) from None
         except subprocess.TimeoutExpired:
-            error = SandboxError(
-                f"Docker did not start the container within {START_TIMEOUT_SECONDS} "
-                "seconds. Check that Docker Desktop is running."
-            )
-        else:
-            if code == 0:
-                self.container = name
-                return
-            error = SandboxError(
-                "Docker could not start the sandbox container. Check that Docker "
-                f"Desktop is running. Docker said: {output.strip()}"
-            )
-        self._remove_empty_file()  # no container will use it
-        raise error
+            # As with a command: stopping `docker run` would leave the
+            # container running, so it is removed.
+            self._force_remove(name)
+            raise CommandTimedOut() from None
+        finally:
+            self._remove_empty_file()  # start() makes its own
+        self.setup_command = command
+        return CommandResult(code, output)
+
+    def _force_remove(self, name: str) -> None:
+        """Remove a container and everything running in it; never raises."""
+        try:
+            self._run_process(["docker", "rm", "--force", name], STOP_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     def stop(self) -> None:
-        """Remove the container and everything still running in it.
+        """Remove the container and everything still running in it, and the
+        home volume with what setup installed.
 
         Safe to call twice, and never raises: it runs while cleaning up,
         often after something else has already gone wrong.
         """
         if self.container is not None:
             name, self.container = self.container, None
+            self._force_remove(name)
+        if self.home_volume is not None:
+            volume, self.home_volume = self.home_volume, None
             try:
-                self._run_process(["docker", "rm", "--force", name], STOP_TIMEOUT_SECONDS)
+                self._run_process(["docker", "volume", "rm", "--force", volume], STOP_TIMEOUT_SECONDS)
             except (OSError, subprocess.TimeoutExpired):
                 pass
         self._remove_empty_file()
@@ -282,8 +396,10 @@ class DockerExecutor:
             # Stopping `docker exec` here does not stop the command inside
             # the container: it would keep running. Replacing the container
             # does, along with anything the command started. The project's
-            # files are safe, because they live in the mounted folder.
-            self.stop()
+            # files are safe, because they live in the mounted folder, and
+            # so is the home volume, which only stop() removes.
+            name, self.container = self.container, None
+            self._force_remove(name)
             self.start()
             raise CommandTimedOut() from None
         if code == KILLED_EXIT_CODE:

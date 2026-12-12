@@ -402,3 +402,73 @@ def test_links_made_in_the_container_stay_out_of_the_commit(source_repo, sandbox
     finally:
         clone.remove()
     assert not clone.root.exists()  # left behind before
+
+
+# --- Setup and the home volume (decisions 82 to 84) ---
+# Nothing is downloaded: the network is seen by its interfaces, and what
+# setup "installs" is a file in the home folder.
+
+
+def volume_exists(name: str) -> bool:
+    listed = subprocess.run(
+        ["docker", "volume", "ls", "--quiet", "--filter", f"name={name}"],
+        capture_output=True,
+        encoding="utf-8",
+    )
+    return name in listed.stdout.split()
+
+
+def test_setup_has_the_network_and_what_it_installs_reaches_the_agent(tmp_path, sandbox_image):
+    box = open_box(tmp_path, sandbox_image, keep_home=True)
+    try:
+        setup = box.run_setup(
+            "ls /sys/class/net > $HOME/interfaces.txt && echo installed > $HOME/marker.txt", 60
+        )
+        box.start()
+        seen_by_setup = box.run("cat $HOME/interfaces.txt", 60).output.split()
+        marker = box.run("cat $HOME/marker.txt", 60).output.split()
+        seen_by_agent = box.run("ls /sys/class/net", 60).output.split()
+        volume = box.home_volume
+    finally:
+        box.stop()
+
+    assert setup.exit_code == 0
+    assert "lo" in seen_by_setup and len(seen_by_setup) > 1  # a real network interface
+    assert marker == ["installed"]  # on Linux CI as a user that is not root, too
+    assert seen_by_agent == ["lo"]  # the agent's container has no network
+    assert not volume_exists(volume)
+
+
+def test_the_home_folder_survives_a_timed_out_command(tmp_path, sandbox_image):
+    with open_box(tmp_path, sandbox_image, keep_home=True) as box:
+        box.run("echo kept > $HOME/kept.txt", 60)
+        with pytest.raises(CommandTimedOut):
+            box.run("sleep 30", 2)
+
+        assert box.run("cat $HOME/kept.txt", 60).output.split() == ["kept"]
+
+
+def test_setup_through_the_cli_leaves_its_files_out_of_the_review(
+    tmp_path, monkeypatch, sandbox_image
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "stats.py").write_bytes(b"buggy\n")
+    setup = "mkdir -p pkg.egg-info && echo x > pkg.egg-info/PKG-INFO && echo tools > $HOME/tools.txt"
+    fix = ToolCall("run_command", {"command": "cat $HOME/tools.txt && printf 'fixed\\n' > stats.py"})
+    client = FakeClient([fix, "Fixed."])
+    reviews = []
+
+    def approve(review: str) -> bool:
+        reviews.append(review)
+        return True
+
+    exit_code = main(
+        ["fix stats.py", "--sandbox", "--yes", "--setup", setup], client=client, confirm_apply=approve
+    )
+
+    assert exit_code == 0
+    history = client.calls[-1][0]
+    assert [m.tool_results[0].content for m in history if m.role == "tool"] == ["exit code: 0\ntools"]
+    assert "  not copied back: 1 file the setup command made or changed" in reviews[0].splitlines()
+    assert (tmp_path / "stats.py").read_bytes() == b"fixed\n"
+    assert not (tmp_path / "pkg.egg-info").exists()

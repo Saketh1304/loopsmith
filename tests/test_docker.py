@@ -49,12 +49,16 @@ class FakeDocker:
         exec_times_out=False,
         start_times_out=False,
         missing=False,
+        setup_result=(0, "installed\n"),
+        setup_times_out=False,
     ):
         self.start_result = start_result
         self.exec_result = exec_result
         self.exec_times_out = exec_times_out
         self.start_times_out = start_times_out
         self.missing = missing
+        self.setup_result = setup_result
+        self.setup_times_out = setup_times_out
         self.calls: list[tuple[list[str], int | None]] = []
 
     def __call__(self, args, timeout_seconds):
@@ -63,6 +67,12 @@ class FakeDocker:
             raise FileNotFoundError("docker")
         subcommand = args[1]
         if subcommand == "run":
+            if args[-3:-1] == ["sh", "-c"]:  # a setup container
+                if self.setup_times_out:
+                    raise subprocess.TimeoutExpired(args, timeout_seconds)
+                return self.setup_result
+            if "--detach" not in args:  # a helper, like the one opening the home folder
+                return 0, ""
             if self.start_times_out:
                 raise subprocess.TimeoutExpired(args, timeout_seconds)
             return self.start_result
@@ -77,6 +87,12 @@ class FakeDocker:
 
     def last(self, subcommand: str) -> list[str]:
         return [args for args, _ in self.calls if args[1] == subcommand][-1]
+
+    def setup_call(self) -> list[str]:
+        return [args for args, _ in self.calls if args[-3:-1] == ["sh", "-c"]][-1]
+
+    def volume_calls(self) -> list[list[str]]:
+        return [args for args, _ in self.calls if args[1] == "volume"]
 
 
 # Any image name will do for these tests: the fake runs nothing.
@@ -567,6 +583,127 @@ def test_a_with_block_starts_and_always_stops(tmp_path):
     assert docker.subcommands() == ["run", "rm"]
 
 
+# --- Setup and the home volume (decisions 82 and 83) ---
+
+
+def test_setup_runs_in_a_container_of_its_own_with_the_network_on(tmp_path):
+    docker = FakeDocker()
+
+    result = executor(tmp_path, docker, keep_home=True).run_setup("pip install -e .", 600)
+
+    setup = docker.setup_call()
+    assert result == CommandResult(0, "installed\n")
+    assert setup[:3] == ["docker", "run", "--rm"]  # removed when the command ends
+    assert setup[-4:] == [STAND_IN_IMAGE, "sh", "-c", "pip install -e ."]
+    assert setup[setup.index("--name") + 1].startswith("loopsmith-setup-")
+    assert "--network" not in setup  # Docker's default network
+    # Otherwise the same box as the agent's: folders, limits, hardening.
+    assert setup[setup.index("--volume") + 1] == f"{tmp_path}:/workspace"
+    for flag in ("--init", "--read-only", "--cap-drop", "--memory", "--pids-limit", "--tmpfs"):
+        assert flag in setup
+
+
+def test_setup_and_the_agents_container_share_a_home_volume(tmp_path):
+    docker = FakeDocker()
+    box = executor(tmp_path, docker, keep_home=True)
+
+    box.run_setup("pip install -e .", 600)
+    box.start()
+
+    volume = box.home_volume
+    assert volume.startswith("loopsmith-home-")
+    assert docker.volume_calls() == [["docker", "volume", "create", "--label", LABEL, volume]]
+    agent = docker.last("run")
+    for args in (docker.setup_call(), agent):
+        assert f"{volume}:/home/loopsmith" in args
+        assert "HOME=/home/loopsmith" in args
+    assert agent[agent.index("--network") + 1] == "none"  # the agent still has none
+
+
+def test_without_setup_the_home_folder_stays_in_tmp(tmp_path):
+    docker = FakeDocker()
+
+    executor(tmp_path, docker).start()
+
+    assert "HOME=/tmp" in docker.last("run")
+    assert docker.volume_calls() == []
+
+
+def test_root_opens_the_home_volume_to_a_non_root_user(tmp_path):
+    # A new volume belongs to root; the container's user could not write
+    # to it (seen on 2026-12-12). No special powers are needed for this.
+    docker = FakeDocker()
+
+    executor(tmp_path, docker, keep_home=True, user="1000:1000").start()
+
+    [opener] = [args for args, _ in docker.calls if args[-3:] == ["chmod", "1777", "/home/loopsmith"]]
+    assert opener[opener.index("--user") + 1] == "0:0"
+    assert opener[opener.index("--cap-drop") + 1] == "ALL"
+    assert opener[opener.index("--network") + 1] == "none"
+
+
+def test_running_as_root_needs_no_opening(tmp_path):
+    docker = FakeDocker()
+
+    executor(tmp_path, docker, keep_home=True).start()
+
+    assert not any("chmod" in args for args, _ in docker.calls)
+
+
+def test_a_replaced_container_keeps_the_home_volume(tmp_path):
+    docker = FakeDocker(exec_times_out=True)
+    box = executor(tmp_path, docker, keep_home=True)
+    box.start()
+    volume = box.home_volume
+
+    with pytest.raises(CommandTimedOut):
+        box.run("sleep 1000", 5)
+
+    assert box.home_volume == volume
+    assert len(docker.volume_calls()) == 1  # made once, never removed
+    assert f"{volume}:/home/loopsmith" in docker.last("run")
+
+
+def test_stop_removes_the_home_volume_once(tmp_path):
+    docker = FakeDocker()
+    box = executor(tmp_path, docker, keep_home=True)
+    box.start()
+    volume = box.home_volume
+
+    box.stop()
+    box.stop()
+
+    assert docker.volume_calls()[1:] == [["docker", "volume", "rm", "--force", volume]]
+    assert box.home_volume is None
+
+
+def test_a_setup_that_runs_too_long_is_removed(tmp_path):
+    docker = FakeDocker(setup_times_out=True)
+    box = executor(tmp_path, docker, keep_home=True)
+
+    with pytest.raises(CommandTimedOut):
+        box.run_setup("sleep 1000", 10)
+
+    setup = docker.setup_call()
+    assert docker.last("rm") == ["docker", "rm", "--force", setup[setup.index("--name") + 1]]
+    assert box.setup_command is None
+
+
+def test_setup_without_docker_is_a_clear_sandbox_error(tmp_path):
+    with pytest.raises(SandboxError, match="Docker is not installed"):
+        executor(tmp_path, FakeDocker(missing=True), keep_home=True).run_setup("true", 10)
+
+
+def test_where_says_that_setup_ran_and_the_home_folder_can_be_written(tmp_path):
+    box = executor(tmp_path, FakeDocker(), keep_home=True)
+    assert "setup command" not in box.where
+
+    box.run_setup("pip install -e .", 600)
+
+    assert "the project folder, /tmp and the home folder (/home/loopsmith)" in box.where
+    assert "the setup command `pip install -e .` ran here with the network on" in box.where
+
+
 # --- The --sandbox flag ---
 
 
@@ -576,19 +713,46 @@ class FakeSandbox:
     where = "inside a fake container"
     made: list["FakeSandbox"] = []
     fail_to_start = False
+    # What the fake setup does: its result, whether it runs out of time, and
+    # the files it writes into the work folder, as `pip install -e .`
+    # writes a *.egg-info folder.
+    setup_result = CommandResult(0, "set up")
+    setup_times_out = False
+    files_setup_makes: dict[str, bytes] = {}
 
     def __init__(
-        self, root, image, user=None, network=False, image_description=None, git_dir=None
+        self,
+        root,
+        image,
+        user=None,
+        network=False,
+        image_description=None,
+        git_dir=None,
+        keep_home=False,
     ):
         self.root = root
         self.git_dir = git_dir
         self.image = image
         self.image_description = image_description
         self.network = network
+        self.keep_home = keep_home
         self.started = False
         self.stopped = False
         self.commands: list[str] = []
+        self.setup_commands: list[str] = []
+        self.setup_timeouts: list[int] = []
         FakeSandbox.made.append(self)
+
+    def run_setup(self, command, timeout_seconds):
+        self.setup_commands.append(command)
+        self.setup_timeouts.append(timeout_seconds)
+        for relative, content in FakeSandbox.files_setup_makes.items():
+            path = Path(self.root) / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        if FakeSandbox.setup_times_out:
+            raise CommandTimedOut()
+        return FakeSandbox.setup_result
 
     def start(self):
         if FakeSandbox.fail_to_start:
@@ -629,6 +793,9 @@ def fake_sandbox(monkeypatch, tmp_path):
     monkeypatch.setattr(loopsmith.cli, "DockerExecutor", FakeSandbox)
     monkeypatch.setattr(FakeSandbox, "made", [])
     monkeypatch.setattr(FakeSandbox, "fail_to_start", False)
+    monkeypatch.setattr(FakeSandbox, "setup_result", CommandResult(0, "set up"))
+    monkeypatch.setattr(FakeSandbox, "setup_times_out", False)
+    monkeypatch.setattr(FakeSandbox, "files_setup_makes", {})
     FakeSandbox.images = FakeImageBuilder()
     monkeypatch.setattr(loopsmith.cli, "ensure_image", FakeSandbox.images)
     return FakeSandbox
@@ -690,7 +857,8 @@ def test_the_sandbox_network_flag_reaches_the_container(fake_sandbox, capsys):
 
 
 @pytest.mark.parametrize(
-    "flags", [["--sandbox-network"], ["--sandbox-image", "python:3.13-slim"]]
+    "flags",
+    [["--sandbox-network"], ["--sandbox-image", "python:3.13-slim"], ["--setup", "pip install ."]],
 )
 def test_sandbox_options_without_the_sandbox_are_refused(fake_sandbox, capsys, flags):
     # Ignoring them would let someone believe commands are sandboxed.
@@ -1051,3 +1219,135 @@ def test_sandbox_options_work_with_repo_alone(fake_sandbox, source_repo):
     main(["Look", "--repo", str(source_repo), "--sandbox-network"], client=FakeClient(["Ok."]))
 
     assert fake_sandbox.made[0].network
+
+
+# --- --setup through the CLI (decisions 82 to 84) ---
+
+EGG_INFO = {"pkg.egg-info/PKG-INFO": b"Name: pkg\n"}
+
+
+def test_setup_runs_before_the_agents_container_starts(fake_sandbox, capsys):
+    exit_code = main(["hi", "--sandbox", "--setup", "pip install -e ."], client=FakeClient(["Hi."]))
+
+    err = capsys.readouterr().err
+    [box] = fake_sandbox.made
+    assert exit_code == 0
+    assert box.keep_home is True
+    assert box.setup_commands == ["pip install -e ."]
+    assert "setup, with the network on (at most 10 minutes): pip install -e ." in err
+    assert err.index("setup finished in") < err.index("starting the sandbox container")
+    assert box.started
+
+
+def test_a_failed_setup_ends_the_run_before_any_model_call(fake_sandbox, capsys, monkeypatch):
+    output = "".join(f"line {number}\n" for number in range(1, 31)) + "ERROR: no such package\n"
+    monkeypatch.setattr(fake_sandbox, "setup_result", CommandResult(1, output))
+    client = FakeClient(["never used"])
+
+    exit_code = main(["hi", "--sandbox", "--setup", "pip install nothing"], client=client)
+
+    err = capsys.readouterr().err
+    [box] = fake_sandbox.made
+    assert exit_code == 1
+    assert client.calls == []
+    assert "Error: The setup command failed with exit code 1" in err
+    assert "so the agent did not start" in err
+    assert "[... 11 earlier lines]" in err  # only the last 20 lines are shown
+    assert "ERROR: no such package" in err
+    assert "line 11\n" not in err
+    assert box.stopped and not box.started
+
+
+def test_a_setup_that_runs_out_of_time_ends_the_run(fake_sandbox, capsys, monkeypatch):
+    monkeypatch.setattr(fake_sandbox, "setup_times_out", True)
+    client = FakeClient(["never used"])
+
+    exit_code = main(["hi", "--sandbox", "--setup", "sleep 9999"], client=client)
+
+    assert exit_code == 1
+    assert client.calls == []
+    assert "did not finish within 10 minutes" in capsys.readouterr().err
+    assert fake_sandbox.made[0].stopped
+
+
+def test_setup_gets_ten_minutes_or_the_time_left(fake_sandbox, clock):
+    main(["hi", "--sandbox", "--setup", "x"], client=FakeClient(["Hi."]), clock=clock)
+    main(
+        ["hi", "--sandbox", "--setup", "x", "--time-limit", "2"],
+        client=FakeClient(["Hi."]),
+        clock=clock,
+    )
+
+    assert [box.setup_timeouts for box in fake_sandbox.made] == [[600], [120]]
+
+
+def test_setup_is_not_started_without_enough_time(fake_sandbox, capsys, clock):
+    client = FakeClient(["never used"])
+
+    exit_code = main(
+        ["hi", "--sandbox", "--setup", "x", "--time-limit", "0.05"], client=client, clock=clock
+    )
+
+    assert exit_code == 1
+    assert "leaves too little time for the setup command" in capsys.readouterr().err
+    assert fake_sandbox.made[0].setup_commands == []
+    assert client.calls == []
+
+
+def test_setup_needs_a_command(fake_sandbox, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["hi", "--sandbox", "--setup", "  "], client=FakeClient(["never used"]))
+
+    assert exit_info.value.code == 2
+    assert "--setup needs a command" in capsys.readouterr().err
+
+
+def test_what_setup_writes_stays_out_of_the_review(fake_sandbox, tmp_path, monkeypatch):
+    monkeypatch.setattr(fake_sandbox, "files_setup_makes", EGG_INFO)
+    (tmp_path / "stats.py").write_bytes(b"buggy\n")
+    confirm = ReviewAnswer(True)
+
+    main(
+        ["fix the bug", "--sandbox", "--setup", "pip install -e .", "--yes"],
+        client=FakeClient([EDIT_STATS, "Done."]),
+        confirm_apply=confirm,
+    )
+
+    [review] = confirm.reviews
+    assert review.startswith("Changes made in the copy (1 changed):")
+    assert "pkg.egg-info" not in review
+    assert "  not copied back: 1 file the setup command made or changed" in review.splitlines()
+    assert (tmp_path / "stats.py").read_bytes() == b"fixed\n"
+    assert not (tmp_path / "pkg.egg-info").exists()
+
+
+def test_a_failed_setup_leaves_no_copy_behind(fake_sandbox, tmp_path, capsys, monkeypatch):
+    # What a failed setup wrote is not the agent's work either, so there is
+    # nothing to review and the copy goes.
+    monkeypatch.setattr(fake_sandbox, "files_setup_makes", EGG_INFO)
+    monkeypatch.setattr(fake_sandbox, "setup_result", CommandResult(1, "failed\n"))
+
+    main(["fix", "--sandbox", "--setup", "pip install -e ."], client=FakeClient(["never used"]))
+
+    assert "no changes to apply" in capsys.readouterr().err
+    assert not fake_sandbox.made[0].root.exists()
+    assert not (tmp_path / "pkg.egg-info").exists()
+
+
+def test_what_setup_writes_stays_out_of_the_commit(fake_sandbox, source_repo, capsys, monkeypatch):
+    monkeypatch.setattr(fake_sandbox, "files_setup_makes", EGG_INFO)
+
+    exit_code = main(
+        ["Fix the bug", "--repo", str(source_repo), "--setup", "pip install -e .", "--yes"],
+        client=FakeClient([EDIT_STATS, "Done."]),
+    )
+
+    err = capsys.readouterr().err
+    root = fake_sandbox.made[0].root
+    assert exit_code == 0
+    assert fake_sandbox.made[0].setup_commands == ["pip install -e ."]
+    assert "committed 1 changed file" in err
+    assert "M  stats.py" in err
+    assert "not committed: 1 file the setup command made or changed" in err
+    untracked = git_out(root, "status", "--porcelain", "--untracked-files=all")
+    assert untracked == "?? pkg.egg-info/PKG-INFO"

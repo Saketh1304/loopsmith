@@ -17,6 +17,7 @@ assume nobody else changes the file, and check before writing.
 
 import difflib
 import hashlib
+import os
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -45,6 +46,9 @@ class Changes:
     # machine cannot even open one made there. Never copied back either
     # (decision 81).
     links: tuple[str, ...] = ()
+    # Files the setup command made, changed or deleted, which the agent then
+    # left as they were: the setup's work, not the agent's (decision 84).
+    setup: tuple[str, ...] = ()
 
     @property
     def count(self) -> int:
@@ -64,6 +68,8 @@ class WorkingCopy:
         self.project = project  # the real project folder
         self.root = root  # the copy the agent works on
         self._fingerprints = fingerprints  # relative path -> SHA-256 when copied
+        # With --setup: what the setup command changed in the copy.
+        self.setup_writes: SetupWrites | None = None
 
     @property
     def file_count(self) -> int:
@@ -96,6 +102,7 @@ class WorkingCopy:
 
     def changes(self) -> Changes:
         """Compare the copy with the fingerprints taken when it was made."""
+        from_setup = self.setup_writes.untouched(self.root) if self.setup_writes else set()
         added, modified, skipped, links = [], [], [], []
         seen = set()
         for relative, path, link in walk(self.root):
@@ -104,19 +111,28 @@ class WorkingCopy:
             seen.add(relative)
             if link:
                 links.append(relative)
+            elif relative in from_setup:
+                continue
             elif is_secrets_file(path):
                 skipped.append(relative)
             elif relative not in self._fingerprints:
                 added.append(relative)
             elif _fingerprint(path) != self._fingerprints[relative]:
                 modified.append(relative)
-        deleted = [relative for relative in self._fingerprints if relative not in seen]
+        # A file the setup command deleted, and nobody brought back, was not
+        # deleted by the agent.
+        deleted = [
+            relative
+            for relative in self._fingerprints
+            if relative not in seen and relative not in from_setup
+        ]
         return Changes(
             added=tuple(sorted(added)),
             modified=tuple(sorted(modified)),
             deleted=tuple(sorted(deleted)),
             skipped=tuple(sorted(skipped)),
             links=tuple(sorted(links)),
+            setup=tuple(sorted(from_setup)),
         )
 
     def review(self, changes: Changes) -> str:
@@ -130,6 +146,10 @@ class WorkingCopy:
             lines += [f"  {label:<8} {relative}" for relative in group]
         lines += [f"  not copied back (a secrets file): {relative}" for relative in changes.skipped]
         lines += [f"  not copied back (a link): {relative}" for relative in changes.links]
+        if changes.setup:
+            count = len(changes.setup)
+            noun = "file" if count == 1 else "files"
+            lines.append(f"  not copied back: {count} {noun} the setup command made or changed")
 
         diff = []
         for relative in changes.modified + changes.added:
@@ -194,6 +214,54 @@ class WorkingCopy:
             omitted = len(lines) - MAX_DIFF_LINES_PER_FILE
             lines = lines[:MAX_DIFF_LINES_PER_FILE] + [f"[... {omitted:,} more lines of this file]"]
         return lines
+
+
+def file_fingerprints(root: Path) -> dict[str, str]:
+    """A fingerprint of every ordinary file under `root`, by its path. Links
+    and tool folders are left out, as everywhere else."""
+    return {relative: _fingerprint(path) for relative, path, link in walk(root) if not link}
+
+
+@dataclass(frozen=True)
+class SetupWrites:
+    """What the setup command changed in the work folder (decision 84): each
+    changed path with its fingerprint after setup, or None where setup
+    deleted the file.
+
+    Such a file is the setup's work, not the agent's, like the *.egg-info
+    folder `pip install -e .` writes. So the review and the commit leave it
+    out, unless the agent changed it again afterwards. Used for the working
+    copy and for the clone alike.
+    """
+
+    after: dict[str, str | None]
+
+    @classmethod
+    def between(cls, before: dict[str, str], after: dict[str, str]) -> "SetupWrites":
+        """From the file fingerprints taken before and after setup. The `|`
+        joins the two sets of paths, like Java's Set.addAll."""
+        return cls(
+            {
+                path: after.get(path)
+                for path in before.keys() | after.keys()
+                if before.get(path) != after.get(path)
+            }
+        )
+
+    def untouched(self, root: Path) -> set[str]:
+        """The paths still exactly as setup left them."""
+        return {
+            path
+            for path, fingerprint in self.after.items()
+            if _fingerprint_now(root / path) == fingerprint
+        }
+
+
+def _fingerprint_now(path: Path) -> str | None:
+    """The file's fingerprint, or None when it is gone or not an ordinary
+    file. os.path.isfile, unlike Path.is_file, never raises, not even for a
+    link Windows cannot open (decision 81)."""
+    return _fingerprint(path) if os.path.isfile(path) else None
 
 
 def _fingerprint(path: Path) -> str:
