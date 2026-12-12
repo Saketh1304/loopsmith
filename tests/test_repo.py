@@ -157,6 +157,21 @@ def test_git_runs_without_prompts_and_without_the_api_key(monkeypatch):
     assert captured["stdin"] == subprocess.DEVNULL
 
 
+def test_git_can_be_given_text_to_read(monkeypatch):
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(args, 0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    run_git(["check-ignore", "--stdin", "-z"], None, 5, "a.py\0")
+
+    assert captured["input"] == "a.py\0"
+    assert "stdin" not in captured  # subprocess.run refuses both at once
+
+
 # --- Committing (decision 79) ---
 
 
@@ -335,6 +350,65 @@ def test_what_setup_made_or_changed_stays_out_of_the_commit(clone):
     left = git_out(clone.root, "status", "--porcelain", "--untracked-files=all")
     assert left == "M README.md\n?? pkg.egg-info/PKG-INFO"  # git_out strips the first space
     assert not (clone.root / ".git" / "loopsmith-pathspecs").exists()
+
+
+def ignore_in_clone(clone, pattern: str) -> None:
+    """An ignore rule, as the repository's own .gitignore would have."""
+    with (clone.root / ".git" / "info" / "exclude").open("a", encoding="utf-8") as handle:
+        handle.write(f"{pattern}\n")
+
+
+def test_setups_files_that_git_ignores_do_not_break_the_commit(clone):
+    # Seen live on 2026-12-12: `pip install -e .` wrote src/*.egg-info,
+    # which loopsmith's own .gitignore ignores. Naming an ignored path in
+    # `git add`, even to leave it out, makes git refuse: "The following
+    # paths are ignored ... Use -f if you really want to add them."
+    ignore_in_clone(clone, "*.egg-info/")
+
+    def setup():
+        (clone.root / "pkg.egg-info").mkdir()
+        (clone.root / "pkg.egg-info" / "PKG-INFO").write_bytes(b"Name: pkg\n")
+
+    run_fake_setup(clone, setup)
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+
+    committed = clone.commit("loopsmith/t-1", "msg")
+
+    assert committed.files == ("M  stats.py",)
+    assert committed.setup == ("pkg.egg-info/PKG-INFO",)
+
+
+def test_a_link_in_an_ignored_folder_does_not_break_the_commit(clone, unopenable):
+    # The same for a link: a venv the repository ignores (decision 81).
+    ignore_in_clone(clone, "env/")
+    (clone.root / "env" / "bin").mkdir(parents=True)
+    (clone.root / "env" / "bin" / "python3").write_bytes(b"x\n")
+    unopenable("python3")
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+
+    committed = clone.commit("loopsmith/t-1", "msg")
+
+    assert committed.files == ("M  stats.py",)
+    assert committed.links == ("env/bin/python3",)
+
+
+def test_a_failed_git_command_shows_its_error_not_its_hints(tmp_path):
+    output = (
+        "The following paths are ignored by one of your .gitignore files:\n"
+        "src/pkg.egg-info\n"
+        "hint: Use -f if you really want to add them.\n"
+        "hint: Turn this message off by running\n"
+        'hint: "git config advice.addIgnoredFile false"\n'
+    )
+    clone = Clone("x", tmp_path, "main", run_git=lambda args, cwd, timeout: (1, output))
+
+    with pytest.raises(RepoError) as error_info:
+        clone.commit("loopsmith/t-1", "msg")
+
+    message = str(error_info.value)
+    assert "The following paths are ignored" in message
+    assert "src/pkg.egg-info" in message
+    assert "hint:" not in message
 
 
 def test_nothing_but_setups_work_means_no_commit(clone):

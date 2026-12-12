@@ -55,27 +55,35 @@ LOCAL_EXCLUDES = [
 # "owner/name", the short way to name a GitHub repository.
 GITHUB_SHORT_FORM = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 
-# (the words after `git`, the folder to run in or None, a time limit or None)
-# -> (exit code, output). Raises subprocess.TimeoutExpired when the time runs
-# out, and FileNotFoundError when git is not installed.
-GitRunner = Callable[[list[str], Path | None, int | None], tuple[int, str]]
+# (the words after `git`, the folder to run in or None, a time limit or None,
+# and optionally text for git to read on its standard input) -> (exit code,
+# output). Raises subprocess.TimeoutExpired when the time runs out, and
+# FileNotFoundError when git is not installed.
+GitRunner = Callable[..., tuple[int, str]]
 
 
 class RepoError(Exception):
     """A repository could not be cloned or committed to."""
 
 
-def run_git(args: list[str], cwd: Path | None, timeout_seconds: int | None) -> tuple[int, str]:
+def run_git(
+    args: list[str],
+    cwd: Path | None,
+    timeout_seconds: int | None,
+    input_text: str | None = None,
+) -> tuple[int, str]:
     environment = {k: v for k, v in os.environ.items() if k != API_KEY_VAR}
     # Never ask for a user name or a password: an unattended run has nobody
     # to answer, and a sign-in window would make it hang (decision 80).
     environment["GIT_TERMINAL_PROMPT"] = "0"
     environment["GCM_INTERACTIVE"] = "never"
+    # Standard input is closed, unless there is text for git to read there.
+    feed = {"stdin": subprocess.DEVNULL} if input_text is None else {"input": input_text}
     completed = subprocess.run(
         ["git", *args],
         cwd=cwd,
         env=environment,
-        stdin=subprocess.DEVNULL,
+        **feed,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         timeout=timeout_seconds,
@@ -159,7 +167,13 @@ def remove_tree(path: Path) -> None:
 
 
 def _last_lines(output: str, count: int = 3) -> str:
-    lines = [line for line in output.strip().splitlines() if line.strip()]
+    # git's "hint:" lines come last and would hide the actual error, as
+    # they did in the live run of 2026-12-12.
+    lines = [
+        line
+        for line in output.strip().splitlines()
+        if line.strip() and not line.startswith("hint:")
+    ]
     return " ".join(lines[-count:]) or "(no output)"
 
 
@@ -298,8 +312,10 @@ class Clone:
         gets one: "exclude" leaves it out, "literal" reads characters such as
         * as themselves, and "top" counts the path from the top of the clone.
         They reach git in a file, so no number of them can make the command
-        line too long (decision 84).
+        line too long (decision 84). Paths git ignores are dropped first.
         """
+        ignored = self._ignored(paths)
+        paths = tuple(path for path in paths if path not in ignored)
         if not paths:
             self._git("add", "--all")
             return
@@ -310,6 +326,35 @@ class Clone:
             self._git("add", "--all", f"--pathspec-from-file={listing}", "--pathspec-file-nul")
         finally:
             listing.unlink(missing_ok=True)
+
+    def _ignored(self, paths: tuple[str, ...]) -> set[str]:
+        """Which of these paths the repository's ignore rules cover: its
+        .gitignore files and .git/info/exclude.
+
+        git never adds those anyway, and naming one in `git add`, even to
+        leave it out, makes git refuse ("The following paths are ignored
+        ... Use -f if you really want to add them"). Seen live on
+        2026-12-12: `pip install -e .` wrote a *.egg-info folder that the
+        repository ignores, and the commit failed.
+        """
+        if not paths:
+            return set()
+        # The paths go in on standard input and come back the same way,
+        # each ended by a NUL character (-z): no length limit, and no
+        # quoting of unusual names. Exit code 0: some are ignored; 1: none
+        # are; anything else is an error.
+        try:
+            code, output = self._run_git(
+                ["check-ignore", "--stdin", "-z"],
+                self.root,
+                GIT_TIMEOUT_SECONDS,
+                "\0".join(paths) + "\0",
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RepoError(f"git check-ignore did not work in {self.root}: {error}") from None
+        if code not in (0, 1):
+            raise RepoError(f"git check-ignore failed in {self.root}: {_last_lines(output)}")
+        return set(output.split("\0")) & set(paths)
 
     def remove(self) -> None:
         remove_tree(self.root)
