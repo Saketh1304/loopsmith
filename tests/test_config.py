@@ -4,11 +4,14 @@ import pytest
 
 from loopsmith.config import (
     API_KEY_VAR,
+    GITHUB_TOKEN_VAR,
     HOME_ENV_FILE,
     ConfigError,
     find_env_file,
     get_api_key,
+    get_github_token,
     load_env_file,
+    without_secrets,
 )
 
 
@@ -151,6 +154,30 @@ def test_only_loopsmiths_own_settings_are_loaded(tmp_path, monkeypatch):
     assert os.environ[MODEL_VAR] == "some-model"
     # The project's own secrets are none of loopsmith's business.
     assert "DB_PASSWORD" not in os.environ
+
+
+def test_the_github_token_is_read_from_the_same_settings_file(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{API_KEY_VAR}=abc123\n{GITHUB_TOKEN_VAR}=gh-token\n", encoding="utf-8")
+
+    load_env_file(env_file)
+
+    assert get_github_token() == "gh-token"
+
+
+def test_a_missing_github_token_says_how_to_make_one():
+    with pytest.raises(ConfigError) as error_info:
+        get_github_token()
+
+    message = str(error_info.value)
+    assert GITHUB_TOKEN_VAR in message
+    assert "Pull requests: Read and write" in message
+
+
+def test_secrets_are_left_out_of_a_childs_environment():
+    environment = {API_KEY_VAR: "k", GITHUB_TOKEN_VAR: "t", "PATH": "/bin"}
+
+    assert without_secrets(environment) == {"PATH": "/bin"}
 
 
 # --- No test sees another test's settings, or the user's real ones ---

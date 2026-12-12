@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from loopsmith.budget import RunBudget
-from loopsmith.config import API_KEY_VAR
+from loopsmith.config import API_KEY_VAR, GITHUB_TOKEN_VAR
 from loopsmith.sandbox import CommandResult, CommandTimedOut
 from loopsmith.tools import ToolError, Workspace
 from loopsmith.tools.shell import MAX_OUTPUT_CHARS, run_command_tool
@@ -52,6 +52,17 @@ def test_api_key_is_not_passed_to_the_command(workspace, monkeypatch):
     result = run_command_tool(workspace).run({"command": python(code)})
 
     assert "super-secret" not in result
+    assert "None" in result
+
+
+def test_the_github_token_is_not_passed_to_the_command(workspace, monkeypatch):
+    # Decision 87: like the model's key, the token stays with loopsmith.
+    monkeypatch.setenv(GITHUB_TOKEN_VAR, "github-secret")
+    code = f"import os; print(os.environ.get('{GITHUB_TOKEN_VAR}'))"
+
+    result = run_command_tool(workspace).run({"command": python(code)})
+
+    assert "github-secret" not in result
     assert "None" in result
 
 

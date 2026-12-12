@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from loopsmith.config import API_KEY_VAR
+from loopsmith.config import API_KEY_VAR, GITHUB_TOKEN_VAR
+from loopsmith.github import push_environment
 from loopsmith.repo import (
     AUTHOR_EMAIL,
     AUTHOR_NAME,
@@ -22,6 +23,8 @@ from loopsmith.repo import (
     commit_message,
     remove_tree,
     run_git,
+    shorten,
+    touching_workflows,
 )
 from loopsmith.sandbox.working_copy import SetupWrites, file_fingerprints
 
@@ -155,6 +158,22 @@ def test_git_runs_without_prompts_and_without_the_api_key(monkeypatch):
     assert environment["GCM_INTERACTIVE"] == "never"
     assert API_KEY_VAR not in environment
     assert captured["stdin"] == subprocess.DEVNULL
+
+
+def test_git_gets_neither_secret_but_can_be_given_extra_settings(monkeypatch):
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(args, 0, stdout="")
+
+    monkeypatch.setenv(GITHUB_TOKEN_VAR, "github-secret")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    run_git(["push"], None, 5, extra_env={"GIT_CONFIG_COUNT": "1"})
+
+    assert GITHUB_TOKEN_VAR not in captured["env"]
+    assert captured["env"]["GIT_CONFIG_COUNT"] == "1"
 
 
 def test_git_can_be_given_text_to_read(monkeypatch):
@@ -434,6 +453,88 @@ def test_any_number_of_paths_can_be_left_out(clone):
     assert len(committed.setup) == 300
 
 
+# --- Pushing, for --pr (decisions 86 to 88) ---
+
+
+@pytest.fixture
+def bare_remote(source_repo, tmp_path):
+    """A bare copy of source_repo, standing in for GitHub: pushes land here.
+    A bare repository is how a server keeps one, without working files."""
+    bare = tmp_path / "remote.git"
+    subprocess.run(
+        ["git", "clone", "--quiet", "--bare", str(source_repo), str(bare)],
+        check=True,
+        capture_output=True,
+    )
+    return bare
+
+
+def test_the_branch_is_pushed_to_where_the_clone_came_from(bare_remote):
+    clone = Clone.create(str(bare_remote))
+    try:
+        (clone.root / "stats.py").write_bytes(b"fixed\n")
+        committed = clone.commit("loopsmith/fix-abc123", "msg")
+
+        clone.push(committed.branch, push_environment("secret-token"))
+
+        assert git_out(bare_remote, "branch", "--list", "loopsmith/*") == "loopsmith/fix-abc123"
+        pushed = git_out(bare_remote, "rev-parse", "loopsmith/fix-abc123")
+        assert pushed == git_out(clone.root, "rev-parse", "HEAD")
+    finally:
+        clone.remove()
+
+
+def test_a_branch_that_exists_is_never_overwritten(bare_remote):
+    first, second = Clone.create(str(bare_remote)), Clone.create(str(bare_remote))
+    try:
+        for clone, content in ((first, b"one\n"), (second, b"two\n")):
+            (clone.root / "stats.py").write_bytes(content)
+            clone.commit("loopsmith/same-abc123", "msg")
+        first.push("loopsmith/same-abc123")
+
+        with pytest.raises(RepoError, match="git push failed"):
+            second.push("loopsmith/same-abc123")
+    finally:
+        first.remove()
+        second.remove()
+
+
+def test_the_token_never_reaches_the_command_line(tmp_path):
+    seen = []
+
+    def fake_git(args, cwd, timeout, input_text=None, extra_env=None):
+        seen.append((args, extra_env))
+        return 0, ""
+
+    clone = Clone("octo/demo", tmp_path, "main", run_git=fake_git)
+
+    clone.push("loopsmith/fix-abc123", push_environment("secret-token", {}))
+
+    [(args, extra_env)] = seen
+    branch = "refs/heads/loopsmith/fix-abc123"
+    assert args == ["-c", "credential.helper=", "push", "--quiet", "origin", f"{branch}:{branch}"]
+    assert "secret-token" not in " ".join(args)
+    assert extra_env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+
+
+def test_the_commits_paths_are_listed_for_the_workflow_check(clone):
+    (clone.root / ".github" / "workflows").mkdir(parents=True)
+    (clone.root / ".github" / "workflows" / "ci.yml").write_bytes(b"on: push\n")
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+    clone.commit("loopsmith/t-1", "msg")
+
+    paths = clone.changed_paths()
+
+    assert sorted(paths) == [".github/workflows/ci.yml", "stats.py"]
+    assert touching_workflows(paths) == [".github/workflows/ci.yml"]
+
+
+def test_only_github_workflows_count_as_workflows():
+    paths = [".github/workflows/ci.yml", ".github/dependabot.yml", "docs/.github/workflows/x.yml"]
+
+    assert touching_workflows(paths) == [".github/workflows/ci.yml"]
+
+
 # --- Names and messages ---
 
 
@@ -478,8 +579,18 @@ def test_the_commit_message_says_what_was_asked_and_how_the_run_ended():
     assert body.rstrip().endswith("not yet reviewed by a person.")
 
 
-def test_a_long_title_is_shortened():
-    title = commit_message("word " * 40, "finished", "").splitlines()[0]
+def test_a_long_title_is_shortened_at_a_whole_word():
+    # The live run of 2026-12-12 got "...Find the bug in st...".
+    task = (
+        "The tests in examples/buggy_stats fail. Find the bug in stats.py, fix it, "
+        "and run the tests in that folder to confirm."
+    )
 
-    assert len(title) == 72
-    assert title.endswith("...")
+    title = commit_message(task, "finished", "").splitlines()[0]
+
+    assert title == "loopsmith: The tests in examples/buggy_stats fail. Find the bug in..."
+    assert len(title) <= 72
+
+
+def test_a_title_of_one_long_word_is_still_cut():
+    assert shorten("x" * 100, 72) == "x" * 69 + "..."

@@ -10,7 +10,7 @@ import platform
 import subprocess
 from pathlib import Path
 
-from loopsmith.config import API_KEY_VAR
+from loopsmith.config import without_secrets
 from loopsmith.sandbox.base import CommandResult, CommandTimedOut
 
 
@@ -23,8 +23,9 @@ class LocalExecutor:
         return f"on {platform.system()} through the system shell"
 
     def run(self, command: str, timeout_seconds: int) -> CommandResult:
-        # The child process must not inherit the model API key.
-        environment = {k: v for k, v in os.environ.items() if k != API_KEY_VAR}
+        # The child process must not inherit the model API key or the
+        # GitHub token.
+        environment = without_secrets(os.environ)
         try:
             completed = subprocess.run(
                 command,

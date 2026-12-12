@@ -7,15 +7,29 @@ into the environment at startup and is never committed to git.
 
 import os
 from pathlib import Path
+from typing import Mapping
 
 API_KEY_VAR = "GEMINI_API_KEY"
 MODEL_VAR = "GEMINI_MODEL"
+# For --pr: a GitHub token allowed to push and open pull requests on the
+# chosen repositories (decision 87).
+GITHUB_TOKEN_VAR = "GITHUB_TOKEN"
 DEFAULT_MODEL = "gemini-3.5-flash"
 
 # The only settings loopsmith reads from a file. A project's own .env can
 # hold anything (database passwords, other keys); none of it is loopsmith's
 # business, so none of it is loaded (decision 57).
-OWN_SETTINGS = (API_KEY_VAR, MODEL_VAR)
+OWN_SETTINGS = (API_KEY_VAR, MODEL_VAR, GITHUB_TOKEN_VAR)
+
+# The settings that are secrets. No process loopsmith starts gets them,
+# neither a command nor git, unless loopsmith hands one over on purpose.
+SECRET_SETTINGS = (API_KEY_VAR, GITHUB_TOKEN_VAR)
+
+
+def without_secrets(environment: Mapping[str, str]) -> dict[str, str]:
+    """A copy of the environment without loopsmith's secrets, for a process
+    loopsmith starts."""
+    return {name: value for name, value in environment.items() if name not in SECRET_SETTINGS}
 
 
 class ConfigError(Exception):
@@ -88,6 +102,18 @@ def get_api_key() -> str:
             "loopsmith in any folder."
         )
     return key
+
+
+def get_github_token() -> str:
+    """Return the GitHub token for --pr, or raise ConfigError with a fix."""
+    token = os.environ.get(GITHUB_TOKEN_VAR, "").strip()
+    if not token:
+        raise ConfigError(
+            f"--pr needs {GITHUB_TOKEN_VAR}: a GitHub fine-grained token allowed "
+            "'Contents: Read and write' and 'Pull requests: Read and write' on the "
+            f"repository. Put it next to {API_KEY_VAR} in your .env or ~/.loopsmith.env."
+        )
+    return token
 
 
 def get_model_name() -> str:

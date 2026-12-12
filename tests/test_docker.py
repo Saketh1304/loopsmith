@@ -15,8 +15,11 @@ from pathlib import Path
 import pytest
 
 import loopsmith.cli
+import loopsmith.repo
 from loopsmith.cli import main, short_list, system_prompt
-from loopsmith.config import API_KEY_VAR
+from loopsmith.config import API_KEY_VAR, GITHUB_TOKEN_VAR
+from loopsmith.github import GitHubError
+from loopsmith.repo import RepoError
 from loopsmith.llm import ModelError, ModelReply, ToolCall
 from loopsmith.llm.fake import FakeClient
 from loopsmith.sandbox import (
@@ -1375,3 +1378,186 @@ def test_what_setup_writes_stays_out_of_the_commit(fake_sandbox, source_repo, ca
     assert "not committed: 1 file the setup command made or changed" in err
     untracked = git_out(root, "status", "--porcelain", "--untracked-files=all")
     assert untracked == "?? pkg.egg-info/PKG-INFO"
+
+
+# --- --pr: push the branch, open a draft pull request (decisions 86 to 88) ---
+
+
+class FakeGitHub:
+    """Stands in for GitHub's API: records each pull request asked for."""
+
+    def __init__(self, error: GitHubError | None = None):
+        self.error = error
+        self.opened: list[dict] = []
+
+    def open_draft_pull_request(self, repo, head, base, title, body):
+        self.opened.append(
+            {"repo": repo.full_name, "head": head, "base": base, "title": title, "body": body}
+        )
+        if self.error is not None:
+            raise self.error
+        return f"https://github.com/{repo.full_name}/pull/1"
+
+
+@pytest.fixture
+def github_stand_in(source_repo, tmp_path_factory, monkeypatch):
+    """octo/demo, cloned from and pushed to a bare repository on disk instead
+    of github.com, and a token in the settings."""
+    root = tmp_path_factory.mktemp("github")
+    bare = root / "octo" / "demo.git"
+    bare.parent.mkdir()
+    subprocess.run(
+        ["git", "clone", "--quiet", "--bare", str(source_repo), str(bare)],
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setattr(loopsmith.repo, "GITHUB_ADDRESS", root.as_uri() + "/{name}.git")
+    monkeypatch.setenv(GITHUB_TOKEN_VAR, "secret-token")
+    return bare
+
+
+PR_RUN = ["Fix the bug", "--repo", "octo/demo", "--yes", "--pr"]
+
+
+def pushed_branches(bare) -> str:
+    return git_out(bare, "branch", "--list", "loopsmith/*")
+
+
+def test_pr_pushes_the_branch_and_opens_a_draft_pull_request(
+    fake_sandbox, github_stand_in, capsys
+):
+    github = FakeGitHub()
+
+    exit_code = main(PR_RUN, client=FakeClient([EDIT_STATS, "Done."]), github=github)
+
+    err = capsys.readouterr().err
+    [opened] = github.opened
+    branch = pushed_branches(github_stand_in)
+    assert exit_code == 0
+    assert re.fullmatch(r"loopsmith/fix-the-bug-[0-9a-f]{6}", branch)
+    assert (opened["repo"], opened["head"], opened["base"]) == ("octo/demo", branch, "main")
+    assert opened["title"] == "loopsmith: Fix the bug"
+    assert "## Task\n\nFix the bug" in opened["body"]
+    assert "## How the run ended\n\nfinished" in opened["body"]
+    assert "- `M  stats.py`" in opened["body"]
+    assert f"pushed branch {branch} to octo/demo" in err
+    assert "opened a draft pull request: https://github.com/octo/demo/pull/1" in err
+    assert "nothing was pushed" not in err
+    assert not fake_sandbox.made[0].root.exists()  # the work is on GitHub now
+
+
+def test_pr_needs_repo(fake_sandbox, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["hi", "--pr"], client=FakeClient(["never used"]))
+
+    assert exit_info.value.code == 2
+    assert "--pr needs --repo with a repository on GitHub" in capsys.readouterr().err
+
+
+def test_pr_needs_a_repository_on_github(fake_sandbox, source_repo):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["hi", "--repo", str(source_repo), "--pr"], client=FakeClient(["never used"]))
+
+    assert exit_info.value.code == 2
+
+
+def test_pr_without_a_token_stops_before_anything_starts(fake_sandbox, capsys):
+    client = FakeClient(["never used"])
+
+    exit_code = main(["Fix it", "--repo", "octo/demo", "--pr"], client=client)
+
+    assert exit_code == 1
+    assert "Error: --pr needs GITHUB_TOKEN" in capsys.readouterr().err
+    assert client.calls == []
+    assert fake_sandbox.made == []  # nothing cloned, no sandbox
+
+
+def test_workflow_changes_are_never_pushed(fake_sandbox, github_stand_in, capsys):
+    github = FakeGitHub()
+    workflow = ToolCall("write_file", {"path": ".github/workflows/ci.yml", "content": "on: push\n"})
+
+    exit_code = main(PR_RUN, client=FakeClient([workflow, "Done."]), github=github)
+
+    err = capsys.readouterr().err
+    assert exit_code == 1
+    assert "not pushed: the changes touch .github/workflows/ci.yml" in err
+    assert github.opened == []
+    assert pushed_branches(github_stand_in) == ""
+    assert fake_sandbox.made[0].root.exists()  # the commit is kept
+
+
+def test_a_failed_push_keeps_the_commit(fake_sandbox, github_stand_in, capsys, monkeypatch):
+    def refuse(self, branch, extra_env=None):
+        raise RepoError("git push failed: remote: Permission denied")
+
+    monkeypatch.setattr(loopsmith.repo.Clone, "push", refuse)
+    github = FakeGitHub()
+
+    exit_code = main(PR_RUN, client=FakeClient([EDIT_STATS, "Done."]), github=github)
+
+    err = capsys.readouterr().err
+    assert exit_code == 1
+    assert "could not push the branch (git push failed: remote: Permission denied)" in err
+    assert "The commit is in" in err
+    assert github.opened == []
+    assert fake_sandbox.made[0].root.exists()
+
+
+def test_a_refused_pull_request_leaves_the_branch_on_github(fake_sandbox, github_stand_in, capsys):
+    refusal = GitHubError("HTTP 422: a pull request for this branch may exist already.")
+    github = FakeGitHub(refusal)
+
+    exit_code = main(PR_RUN, client=FakeClient([EDIT_STATS, "Done."]), github=github)
+
+    err = capsys.readouterr().err
+    branch = pushed_branches(github_stand_in)
+    assert exit_code == 1
+    assert "could not open the pull request (HTTP 422" in err
+    assert f"The branch {branch} is on GitHub" in err
+    assert not fake_sandbox.made[0].root.exists()
+
+
+def test_no_changes_means_no_push_and_no_pull_request(fake_sandbox, github_stand_in):
+    github = FakeGitHub()
+
+    exit_code = main(
+        ["Look around", "--repo", "octo/demo", "--pr"],
+        client=FakeClient(["Nothing to do."]),
+        github=github,
+    )
+
+    assert exit_code == 0
+    assert github.opened == []
+    assert pushed_branches(github_stand_in) == ""
+
+
+class EditThenInterrupt(EditThenFail):
+    """Asks for one edit, then the user presses Ctrl+C."""
+
+    def generate(self, messages, system=None, tools=None):
+        if self.calls == 1:
+            raise KeyboardInterrupt
+        return super().generate(messages, system, tools)
+
+
+def test_ctrl_c_pushes_nothing(fake_sandbox, github_stand_in, capsys):
+    github = FakeGitHub()
+
+    exit_code = main(PR_RUN, client=EditThenInterrupt(), github=github)
+
+    assert exit_code == 130
+    assert "stopped with Ctrl+C, so nothing was pushed" in capsys.readouterr().err
+    assert github.opened == []
+    assert pushed_branches(github_stand_in) == ""
+
+
+def test_the_setup_command_is_named_in_the_pull_request(fake_sandbox, github_stand_in):
+    github = FakeGitHub()
+
+    main(
+        [*PR_RUN, "--setup", "pip install -e ."],
+        client=FakeClient([EDIT_STATS, "Done."]),
+        github=github,
+    )
+
+    assert "`pip install -e .` ran first, with the network on." in github.opened[0]["body"]

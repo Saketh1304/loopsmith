@@ -7,6 +7,7 @@ Usage:
     loopsmith "run the tests and fix what fails" --sandbox --yes --time-limit 30
     loopsmith "fix the failing test" --repo owner/name --yes --time-limit 30
     loopsmith "fix the failing test" --repo owner/name --setup "pip install -e ." --yes
+    loopsmith "fix the failing test" --repo owner/name --yes --pr
     loopsmith --list-models
 """
 
@@ -14,23 +15,40 @@ import argparse
 import math
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 from loopsmith import __version__
 from loopsmith.agent import DEFAULT_MAX_STEPS, Agent, AgentResult, Approver
 from loopsmith.budget import BudgetedClient, Clock, RunBudget, describe_seconds
-from loopsmith.config import ConfigError, get_api_key, get_model_name, load_env_file
+from loopsmith.config import (
+    ConfigError,
+    get_api_key,
+    get_github_token,
+    get_model_name,
+    load_env_file,
+)
 from loopsmith.context import DEFAULT_CONTEXT_BUDGET, SummaryReport, TrimReport
 from loopsmith.llm import ModelClient, ModelError, ToolCall, ToolResult, Usage
 from loopsmith.llm.gemini import GeminiClient
 from loopsmith.llm.retry import RetryingClient
+from loopsmith.github import (
+    GitHub,
+    GitHubError,
+    GitHubRepo,
+    github_repo,
+    pull_request_body,
+    push_environment,
+)
 from loopsmith.repo import (
     CLONE_TIMEOUT_SECONDS,
     Clone,
+    CommitResult,
     RepoError,
     branch_name,
     commit_message,
+    touching_workflows,
 )
 from loopsmith.sandbox import (
     SETUP_TIMEOUT_SECONDS,
@@ -173,6 +191,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="clone this repository (owner/name on GitHub, a URL or a local folder), "
         "work on the clone in the sandbox, and commit the result on a new branch "
         "there; nothing is pushed (implies --sandbox)",
+    )
+    parser.add_argument(
+        "--pr",
+        action="store_true",
+        help="with --repo on GitHub, push the new branch and open a draft pull request; "
+        "needs GITHUB_TOKEN, a token allowed to push and open pull requests there",
     )
     parser.add_argument(
         "--version", action="version", version=f"loopsmith {__version__}"
@@ -541,11 +565,32 @@ def run_ending(result: AgentResult | None) -> str:
     return f"{result.text} The agent may not have checked its work, such as by running the tests."
 
 
-def finish_clone(clone: Clone, task: str, result: AgentResult | None) -> None:
+@dataclass(frozen=True)
+class PullRequestPlan:
+    """What --pr needs at the end of the run (decision 86)."""
+
+    github: GitHub
+    repo: GitHubRepo
+    token: str
+    setup_command: str | None = None
+
+
+def finish_clone(
+    clone: Clone,
+    task: str,
+    result: AgentResult | None,
+    plan: PullRequestPlan | None = None,
+    interrupted: bool = False,
+) -> bool:
     """Commit the changes on a new branch in the clone, however the run
-    ended (decision 79). Never raises: it runs while cleaning up, perhaps
-    after something else went wrong. Nothing is ever lost: a clone with
-    changes is kept, and only an unchanged one is deleted."""
+    ended (decision 79), and with --pr push it and open a draft pull
+    request (decision 86).
+
+    Returns False when --pr asked for a pull request that was not opened.
+    Never raises: it runs while cleaning up, perhaps after something else
+    went wrong. Nothing is ever lost: a clone with changes is kept until
+    its branch is on GitHub, and only an unchanged one is deleted.
+    """
     message = commit_message(task, run_ending(result), result.text if result else "")
     try:
         committed = clone.commit(branch_name(task), message)
@@ -554,16 +599,17 @@ def finish_clone(clone: Clone, task: str, result: AgentResult | None) -> None:
             f"  .. could not commit the changes ({error}). They are in {clone.root}",
             file=sys.stderr,
         )
-        return
+        return plan is None
     if committed is None:
         print("  .. no changes, so nothing was committed", file=sys.stderr)
         clone.remove()
-        return
+        return True
     count = len(committed.files)
     noun = "file" if count == 1 else "files"
+    pushed_note = "" if plan else "; nothing was pushed"
     print(
         f"  .. committed {count} changed {noun} on branch {committed.branch} "
-        f"({committed.commit}); nothing was pushed",
+        f"({committed.commit}){pushed_note}",
         file=sys.stderr,
     )
     for line in committed.files:
@@ -577,10 +623,77 @@ def finish_clone(clone: Clone, task: str, result: AgentResult | None) -> None:
             f"  .. not committed: {count} {noun} the setup command made or changed",
             file=sys.stderr,
         )
-    print(
-        f'  .. the clone is in {clone.root}; see the commit with: git -C "{clone.root}" show',
-        file=sys.stderr,
+    if plan is None:
+        print(
+            f'  .. the clone is in {clone.root}; see the commit with: git -C "{clone.root}" show',
+            file=sys.stderr,
+        )
+        return True
+    return open_pull_request(clone, committed, message, task, result, plan, interrupted)
+
+
+def open_pull_request(
+    clone: Clone,
+    committed: CommitResult,
+    message: str,
+    task: str,
+    result: AgentResult | None,
+    plan: PullRequestPlan,
+    interrupted: bool,
+) -> bool:
+    """Push the branch and open a draft pull request (decisions 86 to 88).
+
+    Returns True once the pull request is open. When a step fails, what is
+    done so far stays and the message says where; the clone is removed only
+    once the branch is safely on GitHub.
+    """
+    kept = f"The commit is in {clone.root}"
+    if interrupted:
+        print(f"  .. stopped with Ctrl+C, so nothing was pushed. {kept}", file=sys.stderr)
+        return False
+    try:
+        workflows = touching_workflows(clone.changed_paths())
+    except RepoError as error:
+        print(f"  .. not pushed: the changes could not be listed ({error}). {kept}", file=sys.stderr)
+        return False
+    if workflows:
+        print(
+            f"  .. not pushed: the changes touch {short_list(tuple(workflows))}, and once "
+            "pushed, a workflow can run on GitHub with the repository's secrets "
+            f"(decision 88). {kept}",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        clone.push(committed.branch, push_environment(plan.token))
+    except RepoError as error:
+        print(f"  .. could not push the branch ({error}). {kept}", file=sys.stderr)
+        return False
+    print(f"  .. pushed branch {committed.branch} to {plan.repo.full_name}", file=sys.stderr)
+    body = pull_request_body(
+        task,
+        run_ending(result),
+        result.text if result else "",
+        committed.files,
+        committed.links,
+        committed.setup,
+        plan.setup_command,
     )
+    try:
+        url = plan.github.open_draft_pull_request(
+            plan.repo, committed.branch, clone.base_branch, message.splitlines()[0], body
+        )
+    except GitHubError as error:
+        print(
+            f"  .. could not open the pull request ({error}). The branch "
+            f"{committed.branch} is on GitHub, so one can be opened from it there.",
+            file=sys.stderr,
+        )
+        clone.remove()
+        return False
+    print(f"  .. opened a draft pull request: {url}", file=sys.stderr)
+    clone.remove()
+    return True
 
 
 def approve_everything(call: ToolCall, preview: str) -> bool:
@@ -606,13 +719,15 @@ def main(
     approve: Approver | None = None,
     confirm_apply: ApplyConfirmer | None = None,
     clock: Clock | None = None,
+    github: GitHub | None = None,
 ) -> int:
     """Run the CLI. Returns the process exit code (0 means success).
 
-    `client`, `approve`, `confirm_apply` and `clock` exist so tests can pass
-    in a fake model, scripted answers and a clock they move by hand. In
-    normal use all are None: a real GeminiClient is created, the user is
-    asked on the terminal, and time is the real time.
+    `client`, `approve`, `confirm_apply`, `clock` and `github` exist so tests
+    can pass in a fake model, scripted answers, a clock they move by hand
+    and a fake GitHub. In normal use all are None: a real GeminiClient is
+    created, the user is asked on the terminal, time is the real time, and
+    --pr talks to the real GitHub.
     """
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -628,6 +743,12 @@ def main(
         parser.error("--sandbox-image, --sandbox-network and --setup only work with --sandbox")
     if args.setup is not None and not args.setup.strip():
         parser.error("--setup needs a command, such as --setup \"pip install -e .\"")
+    target = github_repo(args.repo) if args.pr and args.repo else None
+    if args.pr and target is None:
+        parser.error(
+            "--pr needs --repo with a repository on GitHub: owner/name or "
+            "https://github.com/owner/name"
+        )
 
     load_env_file()
     try:
@@ -639,6 +760,13 @@ def main(
             for name in client.list_models():
                 print(name)
             return 0
+
+        # Before anything is cloned or asked of the model: a missing token
+        # should cost nothing.
+        plan = None
+        if target is not None:
+            token = get_github_token()
+            plan = PullRequestPlan(github or GitHub(token), target, token, args.setup)
 
         # The run's budget starts now, so making the copy and starting the
         # container count against the time limit too (decision 74).
@@ -674,6 +802,8 @@ def main(
             git_dir = project / ".git"
         result: AgentResult | None = None
         finished = False
+        interrupted = False
+        delivered = True  # False when --pr's pull request was not opened
         try:
             workspace = Workspace(root)
             # Started before the first model call, so a Docker problem or a
@@ -718,12 +848,16 @@ def main(
             print_total_usage(result, subagents)
             print(result.text)
             finished = True
+        except KeyboardInterrupt:
+            # The user stopped the run: nothing goes to GitHub.
+            interrupted = True
+            raise
         finally:
             if clone is not None:
-                finish_clone(clone, args.task, result)
+                delivered = finish_clone(clone, args.task, result, plan, interrupted)
             elif copy is not None:
                 finish_copy(copy, (confirm_apply or ask_to_apply) if finished else None)
-        return 0 if result.finished else 1
+        return 0 if result.finished and delivered else 1
     except (ConfigError, ModelError, SandboxError, RepoError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

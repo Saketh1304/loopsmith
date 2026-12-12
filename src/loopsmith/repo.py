@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from loopsmith.config import API_KEY_VAR
+from loopsmith.config import without_secrets
 from loopsmith.links import walk
 from loopsmith.sandbox.working_copy import SetupWrites
 from loopsmith.secret_files import SKIPPED_FOLDERS
@@ -56,10 +56,19 @@ LOCAL_EXCLUDES = [
 GITHUB_SHORT_FORM = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 
 # (the words after `git`, the folder to run in or None, a time limit or None,
-# and optionally text for git to read on its standard input) -> (exit code,
-# output). Raises subprocess.TimeoutExpired when the time runs out, and
-# FileNotFoundError when git is not installed.
+# optionally text for git to read on its standard input, and optionally
+# extra environment variables) -> (exit code, output). Raises
+# subprocess.TimeoutExpired when the time runs out, and FileNotFoundError
+# when git is not installed.
 GitRunner = Callable[..., tuple[int, str]]
+
+# Where "owner/name" points. Tests point it at local repositories.
+GITHUB_ADDRESS = "https://github.com/{name}.git"
+
+# Changes under this folder are never pushed (decision 88).
+WORKFLOWS_FOLDER = ".github/workflows/"
+
+PUSH_TIMEOUT_SECONDS = 120
 
 
 class RepoError(Exception):
@@ -71,12 +80,16 @@ def run_git(
     cwd: Path | None,
     timeout_seconds: int | None,
     input_text: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
-    environment = {k: v for k, v in os.environ.items() if k != API_KEY_VAR}
+    # Without loopsmith's secrets; a push gets the token in `extra_env`, in
+    # a form only git reads (decision 87).
+    environment = without_secrets(os.environ)
     # Never ask for a user name or a password: an unattended run has nobody
     # to answer, and a sign-in window would make it hang (decision 80).
     environment["GIT_TERMINAL_PROMPT"] = "0"
     environment["GCM_INTERACTIVE"] = "never"
+    environment.update(extra_env or {})
     # Standard input is closed, unless there is text for git to read there.
     feed = {"stdin": subprocess.DEVNULL} if input_text is None else {"input": input_text}
     completed = subprocess.run(
@@ -105,8 +118,7 @@ def clone_url(source: str) -> str:
     if folder.is_dir():
         return folder.resolve().as_uri()
     if GITHUB_SHORT_FORM.match(source):
-        name = source.removesuffix(".git")
-        return f"https://github.com/{name}.git"
+        return GITHUB_ADDRESS.format(name=source.removesuffix(".git"))
     return source
 
 
@@ -125,13 +137,33 @@ def branch_name(task: str, suffix: str | None = None) -> str:
     return f"{BRANCH_PREFIX}{slug or 'task'}-{suffix or uuid.uuid4().hex[:6]}"
 
 
+# git's tools show about this much of a commit's first line; it is also
+# the pull request's title.
+MAX_TITLE_CHARS = 72
+
+
+def shorten(text: str, limit: int) -> str:
+    """`text`, or as many whole words of it as fit with "..." after them.
+    The live run of 2026-12-12 showed a title cut mid-word ("...in st...")."""
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 3]
+    if " " in cut:
+        cut = cut[: cut.rindex(" ")]
+    return cut.rstrip(" ,;:-") + "..."
+
+
+def touching_workflows(paths: list[str]) -> list[str]:
+    """The paths under .github/workflows. Once pushed, a change there can
+    run on GitHub with the repository's secrets (decision 88)."""
+    return [path for path in paths if path.startswith(WORKFLOWS_FOLDER)]
+
+
 def commit_message(task: str, ending: str, summary: str) -> str:
     """A title from the task, then the task, how the run ended, the agent's
     own summary, and who wrote the change."""
     lines = task.strip().splitlines()
-    title = f"loopsmith: {lines[0] if lines else 'task'}"
-    if len(title) > 72:
-        title = title[:69] + "..."
+    title = shorten(f"loopsmith: {lines[0] if lines else 'task'}", MAX_TITLE_CHARS)
     parts = [f"Task: {task.strip()}", f"How the run ended: {ending}"]
     if summary.strip():
         parts.append(f"The agent's summary:\n{summary.strip()}")
@@ -355,6 +387,32 @@ class Clone:
         if code not in (0, 1):
             raise RepoError(f"git check-ignore failed in {self.root}: {_last_lines(output)}")
         return set(output.split("\0")) & set(paths)
+
+    def changed_paths(self) -> list[str]:
+        """Every path the last commit touched. --no-renames lists a moved
+        file under its old path and its new one, so a file moved out of
+        .github/workflows still counts as a change there."""
+        listed = self._git("show", "--name-only", "--no-renames", "--format=", "HEAD")
+        return [line for line in listed.splitlines() if line]
+
+    def push(self, branch: str, extra_env: dict[str, str] | None = None) -> None:
+        """Push the branch to the repository the clone came from, under the
+        same name. Never forced: a branch of that name that already exists
+        on GitHub makes the push fail instead of being replaced.
+
+        `extra_env` carries the token for GitHub, so it never appears on
+        the command line or in a file (decision 87). Raises RepoError.
+        """
+        refspec = f"refs/heads/{branch}:refs/heads/{branch}"
+        args = ["-c", "credential.helper=", "push", "--quiet", "origin", refspec]
+        try:
+            code, output = self._run_git(
+                args, self.root, PUSH_TIMEOUT_SECONDS, extra_env=extra_env
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RepoError(f"git push did not work: {error}") from None
+        if code != 0:
+            raise RepoError(f"git push failed: {_last_lines(output)}")
 
     def remove(self) -> None:
         remove_tree(self.root)
