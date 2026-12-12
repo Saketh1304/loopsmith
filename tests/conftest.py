@@ -12,7 +12,9 @@ Two problems made it necessary, both found on 2026-11-24:
 """
 
 import os
+import subprocess
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -74,3 +76,34 @@ class FakeClock:
 @pytest.fixture
 def clock() -> FakeClock:
     return FakeClock()
+
+
+@pytest.fixture(scope="session")
+def source_repo(tmp_path_factory) -> Path:
+    """A small git repository on disk for --repo to clone, so those tests
+    never touch the network (decision 78). It has two commits, which shows
+    whether a clone is shallow. Its files end lines with \\n only.
+
+    Made once per test run (scope="session") and shared, because building it
+    takes five git commands. Tests only ever clone it, never change it."""
+    repo = tmp_path_factory.mktemp("source")
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            # Its own identity, and no signing or hooks from this machine's
+            # git settings, so it works the same on every machine.
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )  # fmt: skip
+
+    git("init", "--quiet", "-b", "main")
+    (repo / "stats.py").write_bytes(b"def mean(xs):\n    return sum(xs) / len(xs)\n")
+    git("add", "--all")
+    git("commit", "--quiet", "--no-verify", "-m", "First")
+    (repo / "README.md").write_bytes(b"# demo\n")
+    git("add", "--all")
+    git("commit", "--quiet", "--no-verify", "-m", "Second")
+    return repo

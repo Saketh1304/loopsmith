@@ -1,0 +1,292 @@
+"""Tests for working on a fresh clone. They use real git on small
+repositories in pytest's folders, never the network (decision 78)."""
+
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from loopsmith.config import API_KEY_VAR
+from loopsmith.repo import (
+    AUTHOR_EMAIL,
+    AUTHOR_NAME,
+    LOCAL_EXCLUDES,
+    Clone,
+    RepoError,
+    branch_name,
+    clone_url,
+    commit_message,
+    run_git,
+)
+
+
+def git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, encoding="utf-8"
+    ).stdout.strip()
+
+
+def clones_left() -> list[Path]:
+    return list(Path(tempfile.gettempdir()).glob("loopsmith-clone-*"))
+
+
+@pytest.fixture
+def clone(source_repo):
+    made = Clone.create(str(source_repo))
+    yield made
+    made.remove()
+
+
+# --- Where to clone from ---
+
+
+def test_owner_slash_name_means_a_repository_on_github():
+    assert clone_url("octocat/hello-world") == "https://github.com/octocat/hello-world.git"
+    assert clone_url("octocat/hello-world.git") == "https://github.com/octocat/hello-world.git"
+
+
+def test_full_addresses_are_used_as_they_are():
+    for address in ("https://gitlab.com/group/project.git", "git@github.com:owner/name.git"):
+        assert clone_url(address) == address
+
+
+def test_a_local_folder_is_cloned_through_a_file_url(source_repo):
+    # Cloned like a remote: shallow, and sharing no files with the original.
+    assert clone_url(str(source_repo)) == source_repo.resolve().as_uri()
+
+
+def test_a_local_folder_wins_over_the_github_short_form(tmp_path, monkeypatch):
+    (tmp_path / "owner" / "name").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+
+    assert clone_url("owner/name").startswith("file:")
+
+
+# --- Cloning (decision 80) ---
+
+
+def test_the_clone_is_shallow_exact_and_holds_no_credentials(source_repo):
+    made = Clone.create(str(source_repo))
+    try:
+        # Byte for byte: \n stays \n even where Git for Windows would
+        # otherwise write \r\n.
+        stats = (made.root / "stats.py").read_bytes()
+        assert stats == b"def mean(xs):\n    return sum(xs) / len(xs)\n"
+        assert git_out(made.root, "rev-list", "--count", "HEAD") == "1"  # latest commit only
+        assert made.base_branch == "main"
+        assert git_out(made.root, "config", "--get", "core.autocrlf") == "false"
+        assert git_out(made.root, "remote", "get-url", "origin") == source_repo.resolve().as_uri()
+        assert "credential" not in (made.root / ".git" / "config").read_text(encoding="utf-8")
+    finally:
+        made.remove()
+
+    # git's object files are read-only; removing still works, on Windows too.
+    assert not made.root.exists()
+
+
+def test_tool_folders_and_secrets_are_excluded_in_the_clone_only(clone):
+    exclude = (clone.root / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+
+    assert all(pattern in exclude for pattern in LOCAL_EXCLUDES)
+    assert git_out(clone.root, "status", "--porcelain") == ""  # the list is not a project file
+
+
+def test_a_repository_that_cannot_be_cloned_is_a_clear_error(tmp_path):
+    with pytest.raises(RepoError, match="Could not clone .* Check the address"):
+        Clone.create((tmp_path / "missing").as_uri())
+
+    assert clones_left() == []
+
+
+def test_missing_git_is_a_clear_error():
+    def no_git(args, cwd, timeout):
+        raise FileNotFoundError("git")
+
+    with pytest.raises(RepoError, match="git is not installed"):
+        Clone.create("owner/name", run_git=no_git)
+
+    assert clones_left() == []
+
+
+def test_a_clone_that_takes_too_long_is_a_clear_error():
+    def slow(args, cwd, timeout):
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    with pytest.raises(RepoError, match="took longer than 300 seconds"):
+        Clone.create("owner/name", run_git=slow)
+
+    assert clones_left() == []
+
+
+def test_the_clone_switches_off_stored_passwords_and_sign_in_windows():
+    seen = {}
+
+    def recording(args, cwd, timeout):
+        seen["args"] = args
+        return 128, "fatal: could not read Username for 'https://github.com'"
+
+    with pytest.raises(RepoError):
+        Clone.create("owner/private", run_git=recording)
+
+    assert seen["args"][:3] == ["-c", "credential.helper=", "clone"]
+    assert ["--depth", "1"] == seen["args"][4:6]
+
+
+def test_git_runs_without_prompts_and_without_the_api_key(monkeypatch):
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(args, 0, stdout="")
+
+    monkeypatch.setenv(API_KEY_VAR, "super-secret")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    run_git(["status"], None, 5)
+
+    environment = captured["env"]
+    assert environment["GIT_TERMINAL_PROMPT"] == "0"
+    assert environment["GCM_INTERACTIVE"] == "never"
+    assert API_KEY_VAR not in environment
+    assert captured["stdin"] == subprocess.DEVNULL
+
+
+# --- Committing (decision 79) ---
+
+
+def test_changes_are_committed_on_a_new_branch_by_loopsmith(clone):
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+    (clone.root / "new.py").write_bytes(b"print('new')\n")
+    (clone.root / "README.md").unlink()
+
+    committed = clone.commit("loopsmith/fix-abc123", "loopsmith: fix\n\nBody.\n")
+
+    assert committed.branch == "loopsmith/fix-abc123"
+    assert sorted(committed.files) == ["A  new.py", "D  README.md", "M  stats.py"]
+    assert committed.commit == git_out(clone.root, "rev-parse", "--short", "HEAD")
+    assert git_out(clone.root, "rev-parse", "--abbrev-ref", "HEAD") == "loopsmith/fix-abc123"
+    identity = f"{AUTHOR_NAME} <{AUTHOR_EMAIL}>"
+    assert git_out(clone.root, "log", "-1", "--format=%an <%ae>|%cn <%ce>") == f"{identity}|{identity}"
+    assert git_out(clone.root, "log", "-1", "--format=%B") == "loopsmith: fix\n\nBody."
+
+
+def test_tool_folders_and_secrets_stay_out_of_the_commit(clone):
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+    for junk in (
+        "__pycache__/stats.cpython-312.pyc",
+        ".pytest_cache/v/cache/lastfailed",
+        "node_modules/left-pad/index.js",
+        ".env",
+        "backend/.env.local",
+    ):
+        path = clone.root / junk
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    (clone.root / ".env.example").write_bytes(b"GEMINI_API_KEY=\n")  # a key-free template
+
+    committed = clone.commit("loopsmith/t-1", "msg")
+
+    assert sorted(committed.files) == ["A  .env.example", "M  stats.py"]
+
+
+def test_nothing_changed_means_no_commit_and_no_branch(clone):
+    assert clone.commit("loopsmith/t-1", "msg") is None
+
+    assert git_out(clone.root, "branch", "--list", "loopsmith/*") == ""
+    assert git_out(clone.root, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+
+
+def as_if_git_settings_said(monkeypatch, settings: dict[str, str]) -> None:
+    """Set git settings through the environment, as a user's own git
+    settings would: they apply to every git command, but a `-c` on the
+    command line still wins."""
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(settings)))
+    for index, (key, value) in enumerate(settings.items()):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
+
+
+def plain_commit_works(repo: Path) -> bool:
+    attempt = subprocess.run(
+        ["git", "-c", "user.name=x", "-c", "user.email=x@example.invalid",
+         "commit", "--allow-empty", "-m", "check"],
+        cwd=repo, capture_output=True,
+    )  # fmt: skip
+    return attempt.returncode == 0
+
+
+def test_the_users_own_commit_signing_does_not_apply(clone, monkeypatch):
+    # A signature would say the user vouches for code they have not read.
+    as_if_git_settings_said(
+        monkeypatch, {"commit.gpgsign": "true", "gpg.program": "no-such-signing-program"}
+    )
+    assert not plain_commit_works(clone.root)  # the settings really are in force
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+
+    assert clone.commit("loopsmith/t-1", "msg") is not None
+
+
+def test_the_users_own_pre_commit_hook_does_not_apply(clone, tmp_path, monkeypatch):
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")  # rejects every commit
+    hook.chmod(0o755)
+    as_if_git_settings_said(monkeypatch, {"core.hooksPath": hooks.as_posix()})
+    assert not plain_commit_works(clone.root)  # the hook really runs
+    (clone.root / "stats.py").write_bytes(b"fixed\n")
+
+    assert clone.commit("loopsmith/t-1", "msg") is not None
+
+
+# --- Names and messages ---
+
+
+def test_a_branch_name_comes_from_the_task():
+    name = branch_name("Fix the median() bug in stats.py!", suffix="3f9a1c")
+
+    assert name == "loopsmith/fix-the-median-bug-in-stats-py-3f9a1c"
+
+
+def test_a_long_task_is_cut_at_a_whole_word():
+    slug = branch_name("make " * 30, suffix="abcdef").removeprefix("loopsmith/")
+
+    assert slug.endswith("-make-abcdef")
+    assert len(slug.removesuffix("-abcdef")) <= 40
+
+
+def test_the_random_part_keeps_two_runs_of_one_task_apart():
+    names = {branch_name("fix it") for _ in range(5)}
+
+    assert len(names) == 5
+    assert all(re.fullmatch(r"loopsmith/fix-it-[0-9a-f]{6}", name) for name in names)
+
+
+@pytest.mark.parametrize("task", ["Fix the bug", "  ", "a/b..c~^:", "ünïcödé ✓", "x" * 200])
+def test_every_branch_name_is_one_git_accepts(task):
+    name = branch_name(task)
+
+    checked = subprocess.run(["git", "check-ref-format", "--branch", name], capture_output=True)
+    assert checked.returncode == 0, name
+
+
+def test_the_commit_message_says_what_was_asked_and_how_the_run_ended():
+    message = commit_message(
+        "Fix the median bug\nin stats.py", "finished", "Changed middle + 1 to middle - 1."
+    )
+
+    title, _, body = message.partition("\n\n")
+    assert title == "loopsmith: Fix the median bug"
+    assert "Task: Fix the median bug\nin stats.py" in body
+    assert "How the run ended: finished" in body
+    assert "The agent's summary:\nChanged middle + 1 to middle - 1." in body
+    assert body.rstrip().endswith("not yet reviewed by a person.")
+
+
+def test_a_long_title_is_shortened():
+    title = commit_message("word " * 40, "finished", "").splitlines()[0]
+
+    assert len(title) == 72
+    assert title.endswith("...")

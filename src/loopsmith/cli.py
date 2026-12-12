@@ -5,6 +5,7 @@ Usage:
     loopsmith "add a docstring to utils.py" --yes
     loopsmith "run the tests and fix what fails" --sandbox
     loopsmith "run the tests and fix what fails" --sandbox --yes --time-limit 30
+    loopsmith "fix the failing test" --repo owner/name --yes --time-limit 30
     loopsmith --list-models
 """
 
@@ -23,6 +24,13 @@ from loopsmith.context import DEFAULT_CONTEXT_BUDGET, SummaryReport, TrimReport
 from loopsmith.llm import ModelClient, ModelError, ToolCall, ToolResult, Usage
 from loopsmith.llm.gemini import GeminiClient
 from loopsmith.llm.retry import RetryingClient
+from loopsmith.repo import (
+    CLONE_TIMEOUT_SECONDS,
+    Clone,
+    RepoError,
+    branch_name,
+    commit_message,
+)
 from loopsmith.sandbox import (
     IMAGE_DESCRIPTION,
     DockerExecutor,
@@ -141,6 +149,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--sandbox-network",
         action="store_true",
         help="with --sandbox, let commands use the network (off by default)",
+    )
+    parser.add_argument(
+        "--repo",
+        metavar="SOURCE",
+        help="clone this repository (owner/name on GitHub, a URL or a local folder), "
+        "work on the clone in the sandbox, and commit the result on a new branch "
+        "there; nothing is pushed (implies --sandbox)",
     )
     parser.add_argument(
         "--version", action="version", version=f"loopsmith {__version__}"
@@ -389,6 +404,67 @@ def finish_copy(copy: WorkingCopy, confirm: ApplyConfirmer | None) -> None:
     copy.remove()
 
 
+# --- Working on a fresh clone (decisions 78 to 80) ---
+
+
+def make_clone(source: str, budget: RunBudget) -> Clone:
+    """Clone the repository; the clone counts against the time limit."""
+    print(f"  .. cloning {source} (the latest commit only)", file=sys.stderr)
+    time_left = budget.time_left()
+    timeout = CLONE_TIMEOUT_SECONDS
+    if time_left is not None:
+        timeout = max(1, min(CLONE_TIMEOUT_SECONDS, int(time_left)))
+    clone = Clone.create(source, timeout_seconds=timeout)
+    print(
+        f"  .. working on a fresh clone in {clone.root} (branch {clone.base_branch}); "
+        "the result is committed there, and nothing is pushed",
+        file=sys.stderr,
+    )
+    return clone
+
+
+def run_ending(result: AgentResult | None) -> str:
+    """How the run ended, in words for the commit message."""
+    if result is None:
+        return "stopped early, by an error or by Ctrl+C"
+    if result.finished:
+        return "finished"
+    return f"{result.text} The agent may not have checked its work, such as by running the tests."
+
+
+def finish_clone(clone: Clone, task: str, result: AgentResult | None) -> None:
+    """Commit the changes on a new branch in the clone, however the run
+    ended (decision 79). Never raises: it runs while cleaning up, perhaps
+    after something else went wrong. Nothing is ever lost: a clone with
+    changes is kept, and only an unchanged one is deleted."""
+    message = commit_message(task, run_ending(result), result.text if result else "")
+    try:
+        committed = clone.commit(branch_name(task), message)
+    except RepoError as error:
+        print(
+            f"  .. could not commit the changes ({error}). They are in {clone.root}",
+            file=sys.stderr,
+        )
+        return
+    if committed is None:
+        print("  .. no changes, so nothing was committed", file=sys.stderr)
+        clone.remove()
+        return
+    count = len(committed.files)
+    noun = "file" if count == 1 else "files"
+    print(
+        f"  .. committed {count} changed {noun} on branch {committed.branch} "
+        f"({committed.commit}); nothing was pushed",
+        file=sys.stderr,
+    )
+    for line in committed.files:
+        print(f"       {line}", file=sys.stderr)
+    print(
+        f'  .. the clone is in {clone.root}; see the commit with: git -C "{clone.root}" show',
+        file=sys.stderr,
+    )
+
+
 def approve_everything(call: ToolCall, preview: str) -> bool:
     return True
 
@@ -424,6 +500,10 @@ def main(
     args = parser.parse_args(argv)
     if not args.task and not args.list_models:
         parser.error("give a task, or use --list-models")
+    if args.repo:
+        # Someone else's repository means someone else's code: its commands
+        # never run directly on this machine (decision 78).
+        args.sandbox = True
     if not args.sandbox and (args.sandbox_image or args.sandbox_network):
         # Silently ignoring these would let someone think commands are
         # sandboxed when they run on this machine.
@@ -461,15 +541,24 @@ def main(
             approve = approve_everything if args.yes else ask_on_terminal
 
         project = Path.cwd()
-        # With --sandbox the agent works on a copy, and the project changes
-        # only if the user applies the result at the end (decision 68).
-        copy = make_copy(project) if args.sandbox else None
+        # With --repo the agent works on a fresh clone, which is the working
+        # copy, and the result is committed there (decision 78). Otherwise,
+        # with --sandbox it works on a copy, and the project changes only if
+        # the user applies the result at the end (decision 68).
+        clone = make_clone(args.repo, budget) if args.repo else None
+        copy = make_copy(project) if args.sandbox and clone is None else None
+        if clone is not None:
+            root, git_dir = clone.root, clone.root / ".git"
+        else:
+            root = copy.root if copy is not None else project
+            git_dir = project / ".git"
+        result: AgentResult | None = None
         finished = False
         try:
-            workspace = Workspace(copy.root if copy is not None else project)
+            workspace = Workspace(root)
             # Started before the first model call, so a Docker problem costs
             # no requests. Stopped in `finally`, whatever happens in the run.
-            executor = make_executor(args, workspace.root, git_dir=project / ".git")
+            executor = make_executor(args, workspace.root, git_dir=git_dir)
             try:
                 subagents = SubAgents(
                     client,
@@ -494,17 +583,20 @@ def main(
                 )
                 result = agent.run(args.task)
             finally:
-                # Before any review: nothing may still be writing to the copy.
+                # Before any review or commit: nothing may still be writing
+                # to the copy or the clone.
                 if isinstance(executor, DockerExecutor):
                     executor.stop()
             print_total_usage(result, subagents)
             print(result.text)
             finished = True
         finally:
-            if copy is not None:
+            if clone is not None:
+                finish_clone(clone, args.task, result)
+            elif copy is not None:
                 finish_copy(copy, (confirm_apply or ask_to_apply) if finished else None)
         return 0 if result.finished else 1
-    except (ConfigError, ModelError, SandboxError) as error:
+    except (ConfigError, ModelError, SandboxError, RepoError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

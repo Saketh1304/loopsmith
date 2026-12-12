@@ -332,3 +332,24 @@ def test_running_out_of_memory_is_explained_and_the_box_survives(box):
     assert "most likely for using more than the sandbox's 2 GB of memory" in result.output
     # Only the command was killed; the container still works.
     assert box.run("echo alive", 60).output == "alive\n"
+
+
+def test_a_repo_run_sees_a_clean_clone_and_commits_the_change(
+    sandbox_image, source_repo, tmp_path, monkeypatch
+):
+    # Real git on this machine, the real container, a fake model. The first
+    # git status inside the container must be clean: had line endings been
+    # converted on checkout, the container's Linux git would see every file
+    # as changed (decision 80).
+    monkeypatch.chdir(tmp_path)
+    status = ToolCall("run_command", {"command": "git status --porcelain"})
+    edit = ToolCall("write_file", {"path": "stats.py", "content": "fixed\n"})
+    client = FakeClient([status, edit, status, "Done."])
+
+    exit_code = main(["Fix the bug", "--repo", str(source_repo), "--yes"], client=client)
+
+    assert exit_code == 0
+    history = client.calls[-1][0]
+    results = [m.tool_results[0].content for m in history if m.role == "tool"]
+    assert results[0] == "exit code: 0\n(no output)"
+    assert results[2] == "exit code: 0\nM stats.py"

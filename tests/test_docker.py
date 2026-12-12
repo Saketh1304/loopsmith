@@ -6,6 +6,7 @@ tested in test_docker_live.py, which only runs when asked to.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ import pytest
 import loopsmith.cli
 from loopsmith.cli import main, system_prompt
 from loopsmith.config import API_KEY_VAR
-from loopsmith.llm import ModelError, ToolCall
+from loopsmith.llm import ModelError, ModelReply, ToolCall
 from loopsmith.llm.fake import FakeClient
 from loopsmith.sandbox import (
     IMAGE_DESCRIPTION,
@@ -886,3 +887,111 @@ def test_without_the_flag_no_container_is_started(fake_sandbox):
     main(["hi"], client=FakeClient(["Hi."]))
 
     assert fake_sandbox.made == []
+
+
+# --- Working on a fresh clone with --repo (decisions 78 and 79) ---
+
+
+def git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, encoding="utf-8"
+    ).stdout.strip()
+
+
+def test_repo_runs_the_agent_on_a_clone_and_commits_on_a_branch(
+    fake_sandbox, source_repo, tmp_path, capsys
+):
+    exit_code = main(
+        ["Fix the bug", "--repo", str(source_repo), "--yes"],
+        client=FakeClient([EDIT_STATS, "Done."]),
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.out.strip() == "Done."
+    # --repo switched the sandbox on by itself, on the clone and its history.
+    [box] = fake_sandbox.made
+    root = box.root
+    assert root.name.startswith("loopsmith-clone-")
+    assert box.git_dir == root / ".git"
+    assert (root / "stats.py").read_bytes() == b"fixed\n"
+    branch = git_out(root, "rev-parse", "--abbrev-ref", "HEAD")
+    assert re.fullmatch(r"loopsmith/fix-the-bug-[0-9a-f]{6}", branch)
+    assert f"committed 1 changed file on branch {branch}" in captured.err
+    assert "M  stats.py" in captured.err
+    assert "nothing was pushed" in captured.err
+    message = git_out(root, "log", "-1", "--format=%B")
+    assert "How the run ended: finished" in message
+    assert "The agent's summary:\nDone." in message
+    # The source repository and the folder loopsmith ran in are untouched.
+    assert git_out(source_repo, "rev-list", "--count", "HEAD") == "2"
+    assert list(tmp_path.iterdir()) == []
+    assert "working on a copy" not in captured.err
+
+
+def test_with_no_changes_nothing_is_committed_and_the_clone_is_removed(
+    fake_sandbox, source_repo, capsys
+):
+    main(["Look around", "--repo", str(source_repo)], client=FakeClient(["Nothing to do."]))
+
+    assert "no changes, so nothing was committed" in capsys.readouterr().err
+    assert not fake_sandbox.made[0].root.exists()
+
+
+def test_a_run_stopped_by_the_time_limit_is_still_committed(fake_sandbox, source_repo, clock):
+    client = FakeClient(
+        [EDIT_STATS, ToolCall("list_files", {}), "Done."],
+        after_each=lambda: clock.advance(40),
+    )
+
+    exit_code = main(
+        ["Fix the bug", "--repo", str(source_repo), "--yes", "--time-limit", "1"],
+        client=client,
+        clock=clock,
+    )
+
+    assert exit_code == 1
+    message = git_out(fake_sandbox.made[0].root, "log", "-1", "--format=%B")
+    assert "Stopped after 2 steps: the run's time limit of 1 minute ran out." in message
+    assert "may not have checked its work" in message
+
+
+class EditThenFail:
+    """Asks for one edit, then fails the way a model call can."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def generate(self, messages, system=None, tools=None):
+        self.calls += 1
+        if self.calls == 1:
+            return ModelReply(text="", tool_calls=(EDIT_STATS,))
+        raise ModelError("The model server had a problem.", status=500)
+
+
+def test_work_is_committed_even_when_the_run_fails(fake_sandbox, source_repo, capsys):
+    exit_code = main(["Fix the bug", "--repo", str(source_repo), "--yes"], client=EditThenFail())
+
+    assert exit_code == 1
+    assert "Error: The model server had a problem." in capsys.readouterr().err
+    message = git_out(fake_sandbox.made[0].root, "log", "-1", "--format=%B")
+    assert "How the run ended: stopped early, by an error or by Ctrl+C" in message
+
+
+def test_a_repository_that_cannot_be_cloned_stops_before_anything_starts(
+    fake_sandbox, tmp_path, capsys
+):
+    client = FakeClient(["never used"])
+
+    exit_code = main(["Fix it", "--repo", (tmp_path / "missing").as_uri()], client=client)
+
+    assert exit_code == 1
+    assert "Error: Could not clone" in capsys.readouterr().err
+    assert fake_sandbox.made == []
+    assert client.calls == []
+
+
+def test_sandbox_options_work_with_repo_alone(fake_sandbox, source_repo):
+    main(["Look", "--repo", str(source_repo), "--sandbox-network"], client=FakeClient(["Ok."]))
+
+    assert fake_sandbox.made[0].network
