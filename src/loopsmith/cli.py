@@ -565,6 +565,16 @@ def run_ending(result: AgentResult | None) -> str:
     return f"{result.text} The agent may not have checked its work, such as by running the tests."
 
 
+def agent_summary(result: AgentResult | None) -> str:
+    """The agent's own closing words, for the commit and the pull request.
+
+    Only a finished run has them. A stopped run's text is the stop message,
+    which run_ending already gives; as a "summary" it only repeated the
+    ending, as the live --pr run of 2026-12-13 showed (decision 86).
+    """
+    return result.text if result is not None and result.finished else ""
+
+
 @dataclass(frozen=True)
 class PullRequestPlan:
     """What --pr needs at the end of the run (decision 86)."""
@@ -591,7 +601,7 @@ def finish_clone(
     went wrong. Nothing is ever lost: a clone with changes is kept until
     its branch is on GitHub, and only an unchanged one is deleted.
     """
-    message = commit_message(task, run_ending(result), result.text if result else "")
+    message = commit_message(task, run_ending(result), agent_summary(result))
     try:
         committed = clone.commit(branch_name(task), message)
     except RepoError as error:
@@ -673,7 +683,7 @@ def open_pull_request(
     body = pull_request_body(
         task,
         run_ending(result),
-        result.text if result else "",
+        agent_summary(result),
         committed.files,
         committed.links,
         committed.setup,

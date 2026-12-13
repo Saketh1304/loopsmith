@@ -1205,6 +1205,10 @@ def test_a_run_stopped_by_the_time_limit_is_still_committed(fake_sandbox, source
     message = git_out(fake_sandbox.made[0].root, "log", "-1", "--format=%B")
     assert "Stopped after 2 steps: the run's time limit of 1 minute ran out." in message
     assert "may not have checked its work" in message
+    # A stopped run has no summary of its own; its stop message is the
+    # ending already, and is not repeated as one.
+    assert "The agent's summary" not in message
+    assert message.count("Stopped after 2 steps") == 1
 
 
 class EditThenFail:
@@ -1561,3 +1565,22 @@ def test_the_setup_command_is_named_in_the_pull_request(fake_sandbox, github_sta
     )
 
     assert "`pip install -e .` ran first, with the network on." in github.opened[0]["body"]
+
+
+def test_only_a_finished_run_has_a_summary_in_the_pull_request(
+    fake_sandbox, github_stand_in, clock
+):
+    # Seen live on 2026-12-13: a stopped run's description gave its stop
+    # message twice, once as the ending and once as "the agent's summary".
+    finished, stopped = FakeGitHub(), FakeGitHub()
+    main(PR_RUN, client=FakeClient([EDIT_STATS, "Fixed the bug."]), github=finished)
+    slow = FakeClient(
+        [EDIT_STATS, ToolCall("list_files", {}), "Done."], after_each=lambda: clock.advance(40)
+    )
+    main([*PR_RUN, "--time-limit", "1"], client=slow, clock=clock, github=stopped)
+
+    assert "## The agent's summary\n\nFixed the bug." in finished.opened[0]["body"]
+    body = stopped.opened[0]["body"]
+    assert "## The agent's summary" not in body
+    assert body.count("Stopped after 2 steps") == 1
+    assert "may not have checked its work" in body
