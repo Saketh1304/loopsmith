@@ -158,7 +158,40 @@ def test_no_network_is_a_clear_github_error():
         open_demo(FakeTransport(raises=failure))
 
 
+# --- Commenting on the issue (decision 90) ---
+
+
+def test_a_comment_goes_to_the_issue():
+    transport = FakeTransport(reply={"id": 1})
+
+    GitHub("secret-token", transport).comment_on_issue(DEMO, 7, "Done.")
+
+    [(method, address, headers, body)] = transport.requests
+    assert method == "POST"
+    assert address == "https://api.github.com/repos/octo/demo/issues/7/comments"
+    assert headers["Authorization"] == "Bearer secret-token"
+    assert body == {"body": "Done."}
+
+
+def test_a_refused_comment_is_explained():
+    transport = FakeTransport(status=403, reply={"message": "Resource not accessible"})
+
+    with pytest.raises(GitHubError) as error_info:
+        GitHub("t", transport).comment_on_issue(DEMO, 7, "Done.")
+
+    assert str(error_info.value).startswith("HTTP 403: the token may not comment on issues on octo/demo")
+
+
 # --- What the pull request says ---
+
+
+def test_a_pull_request_for_an_issue_says_so_first():
+    body = pull_request_body("Fix it", "finished", "", ("M  a.py",), issue=7)
+
+    # GitHub links "#7" both ways; not "Fixes #7", which would close the
+    # issue on merge whether or not the agent really fixed it.
+    assert body.startswith("Asked for in #7.\n\n## Task")
+    assert "Fixes" not in body
 
 
 def test_the_description_says_what_was_asked_what_happened_and_who_wrote_it():

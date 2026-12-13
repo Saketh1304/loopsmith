@@ -1390,9 +1390,11 @@ def test_what_setup_writes_stays_out_of_the_commit(fake_sandbox, source_repo, ca
 class FakeGitHub:
     """Stands in for GitHub's API: records each pull request asked for."""
 
-    def __init__(self, error: GitHubError | None = None):
+    def __init__(self, error: GitHubError | None = None, comment_error: GitHubError | None = None):
         self.error = error
+        self.comment_error = comment_error
         self.opened: list[dict] = []
+        self.comments: list[tuple[str, int, str]] = []  # (repository, issue, text)
 
     def open_draft_pull_request(self, repo, head, base, title, body):
         self.opened.append(
@@ -1401,6 +1403,11 @@ class FakeGitHub:
         if self.error is not None:
             raise self.error
         return f"https://github.com/{repo.full_name}/pull/1"
+
+    def comment_on_issue(self, repo, number, body):
+        self.comments.append((repo.full_name, number, body))
+        if self.comment_error is not None:
+            raise self.comment_error
 
 
 @pytest.fixture
@@ -1584,3 +1591,102 @@ def test_only_a_finished_run_has_a_summary_in_the_pull_request(
     assert "## The agent's summary" not in body
     assert body.count("Stopped after 2 steps") == 1
     assert "may not have checked its work" in body
+
+
+# --- --issue: the issue that asked for the run (decisions 89 and 90) ---
+
+ISSUE_RUN = [*PR_RUN, "--issue", "7"]
+
+
+def test_the_pull_request_names_the_issue_and_the_issue_hears_back(
+    fake_sandbox, github_stand_in, capsys
+):
+    github = FakeGitHub()
+
+    exit_code = main(ISSUE_RUN, client=FakeClient([EDIT_STATS, "Done."]), github=github)
+
+    assert exit_code == 0
+    assert github.opened[0]["body"].startswith("Asked for in #7.")
+    [(repo, number, comment)] = github.comments
+    assert (repo, number) == ("octo/demo", 7)
+    assert comment.startswith("**loopsmith** worked on this issue.")
+    assert "Draft pull request: https://github.com/octo/demo/pull/1" in comment
+    assert "How the run ended: finished" in comment
+    assert "commented on issue #7" in capsys.readouterr().err
+
+
+def test_without_issue_nothing_is_commented(fake_sandbox, github_stand_in):
+    github = FakeGitHub()
+
+    main(PR_RUN, client=FakeClient([EDIT_STATS, "Done."]), github=github)
+
+    assert github.comments == []
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--issue", "7"], "--issue only works with --pr"),
+        ([*PR_RUN[1:], "--issue", "0"], "is not an issue number"),
+        ([*PR_RUN[1:], "--issue", "abc"], "is not an issue number"),
+    ],
+)
+def test_issue_needs_pr_and_a_number(fake_sandbox, capsys, flags, message):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["Fix it", *flags], client=FakeClient(["never used"]))
+
+    assert exit_info.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_the_issue_hears_when_nothing_changed(fake_sandbox, github_stand_in):
+    github = FakeGitHub()
+
+    main(
+        ["Look", "--repo", "octo/demo", "--pr", "--issue", "7"],
+        client=FakeClient(["Nothing to do."]),
+        github=github,
+    )
+
+    [(_, _, comment)] = github.comments
+    assert "No files were changed, so there is no pull request." in comment
+
+
+def test_the_issue_hears_why_workflow_changes_were_not_pushed(fake_sandbox, github_stand_in):
+    github = FakeGitHub()
+    workflow = ToolCall("write_file", {"path": ".github/workflows/ci.yml", "content": "on: push\n"})
+
+    main(ISSUE_RUN, client=FakeClient([workflow, "Done."]), github=github)
+
+    [(_, _, comment)] = github.comments
+    assert "touch .github/workflows/ci.yml, so they were not pushed" in comment
+
+
+def test_the_issue_hears_about_an_error_and_the_work_kept(fake_sandbox, github_stand_in):
+    # The model failed after one edit: the edit is still committed and
+    # offered as a draft, and the comment says both.
+    github = FakeGitHub()
+
+    exit_code = main(ISSUE_RUN, client=EditThenFail(), github=github)
+
+    [(_, _, comment)] = github.comments
+    assert exit_code == 1
+    assert "Draft pull request: https://github.com/octo/demo/pull/1" in comment
+    assert "The run stopped with an error: The model server had a problem." in comment
+
+
+def test_ctrl_c_comments_nothing(fake_sandbox, github_stand_in):
+    github = FakeGitHub()
+
+    main(ISSUE_RUN, client=EditThenInterrupt(), github=github)
+
+    assert github.comments == []
+
+
+def test_a_failed_comment_changes_nothing_else(fake_sandbox, github_stand_in, capsys):
+    github = FakeGitHub(comment_error=GitHubError("HTTP 403: the token may not comment."))
+
+    exit_code = main(ISSUE_RUN, client=FakeClient([EDIT_STATS, "Done."]), github=github)
+
+    assert exit_code == 0  # the pull request is open; the comment was extra
+    assert "could not comment on issue #7 (HTTP 403" in capsys.readouterr().err

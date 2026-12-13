@@ -122,6 +122,13 @@ def positive_minutes(text: str) -> float:
     return minutes
 
 
+def issue_number(text: str) -> int:
+    """Read --issue: a GitHub issue's number, such as 7."""
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"'{text}' is not an issue number")
+    return int(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="loopsmith",
@@ -197,6 +204,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="with --repo on GitHub, push the new branch and open a draft pull request; "
         "needs GITHUB_TOKEN, a token allowed to push and open pull requests there",
+    )
+    parser.add_argument(
+        "--issue",
+        type=issue_number,
+        metavar="N",
+        help="with --pr, the GitHub issue that asked for this run: the pull request "
+        "says so, and loopsmith comments on the issue with how the run went",
     )
     parser.add_argument(
         "--version", action="version", version=f"loopsmith {__version__}"
@@ -583,6 +597,7 @@ class PullRequestPlan:
     repo: GitHubRepo
     token: str
     setup_command: str | None = None
+    issue: int | None = None  # with --issue: where to report (decision 90)
 
 
 def finish_clone(
@@ -591,16 +606,19 @@ def finish_clone(
     result: AgentResult | None,
     plan: PullRequestPlan | None = None,
     interrupted: bool = False,
+    report: list[str] | None = None,
 ) -> bool:
     """Commit the changes on a new branch in the clone, however the run
     ended (decision 79), and with --pr push it and open a draft pull
     request (decision 86).
 
     Returns False when --pr asked for a pull request that was not opened.
+    `report` collects what happened, in sentences for the issue comment.
     Never raises: it runs while cleaning up, perhaps after something else
     went wrong. Nothing is ever lost: a clone with changes is kept until
     its branch is on GitHub, and only an unchanged one is deleted.
     """
+    report = report if report is not None else []
     message = commit_message(task, run_ending(result), agent_summary(result))
     try:
         committed = clone.commit(branch_name(task), message)
@@ -609,9 +627,11 @@ def finish_clone(
             f"  .. could not commit the changes ({error}). They are in {clone.root}",
             file=sys.stderr,
         )
+        report.append(f"The changes could not be committed: {error}")
         return plan is None
     if committed is None:
         print("  .. no changes, so nothing was committed", file=sys.stderr)
+        report.append("No files were changed, so there is no pull request.")
         clone.remove()
         return True
     count = len(committed.files)
@@ -639,7 +659,7 @@ def finish_clone(
             file=sys.stderr,
         )
         return True
-    return open_pull_request(clone, committed, message, task, result, plan, interrupted)
+    return open_pull_request(clone, committed, message, task, result, plan, interrupted, report)
 
 
 def open_pull_request(
@@ -650,6 +670,7 @@ def open_pull_request(
     result: AgentResult | None,
     plan: PullRequestPlan,
     interrupted: bool,
+    report: list[str],
 ) -> bool:
     """Push the branch and open a draft pull request (decisions 86 to 88).
 
@@ -665,6 +686,7 @@ def open_pull_request(
         workflows = touching_workflows(clone.changed_paths())
     except RepoError as error:
         print(f"  .. not pushed: the changes could not be listed ({error}). {kept}", file=sys.stderr)
+        report.append(f"The changes were not pushed: they could not be listed ({error}).")
         return False
     if workflows:
         print(
@@ -673,11 +695,16 @@ def open_pull_request(
             f"(decision 88). {kept}",
             file=sys.stderr,
         )
+        report.append(
+            f"The changes touch {short_list(tuple(workflows))}, so they were not pushed: "
+            "once pushed, a workflow can run on GitHub with this repository's secrets."
+        )
         return False
     try:
         clone.push(committed.branch, push_environment(plan.token))
     except RepoError as error:
         print(f"  .. could not push the branch ({error}). {kept}", file=sys.stderr)
+        report.append(f"The branch could not be pushed: {error}")
         return False
     print(f"  .. pushed branch {committed.branch} to {plan.repo.full_name}", file=sys.stderr)
     body = pull_request_body(
@@ -688,6 +715,7 @@ def open_pull_request(
         committed.links,
         committed.setup,
         plan.setup_command,
+        plan.issue,
     )
     try:
         url = plan.github.open_draft_pull_request(
@@ -699,11 +727,33 @@ def open_pull_request(
             f"{committed.branch} is on GitHub, so one can be opened from it there.",
             file=sys.stderr,
         )
+        report.append(
+            f"Branch `{committed.branch}` is on GitHub, but the pull request could not be "
+            f"opened: {error}"
+        )
         clone.remove()
         return False
     print(f"  .. opened a draft pull request: {url}", file=sys.stderr)
+    report.append(f"Draft pull request: {url}\n\nHow the run ended: {run_ending(result)}")
     clone.remove()
     return True
+
+
+def report_on_issue(plan: PullRequestPlan | None, report: list[str]) -> None:
+    """With --issue, say on the issue what the run did (decision 90).
+
+    Best effort: a comment that fails is printed and changes nothing else,
+    as the work itself is already committed, pushed or kept.
+    """
+    if plan is None or plan.issue is None or not report:
+        return
+    body = "\n\n".join(["**loopsmith** worked on this issue.", *report])
+    try:
+        plan.github.comment_on_issue(plan.repo, plan.issue, body)
+    except GitHubError as error:
+        print(f"  .. could not comment on issue #{plan.issue} ({error})", file=sys.stderr)
+        return
+    print(f"  .. commented on issue #{plan.issue}", file=sys.stderr)
 
 
 def approve_everything(call: ToolCall, preview: str) -> bool:
@@ -759,8 +809,12 @@ def main(
             "--pr needs --repo with a repository on GitHub: owner/name or "
             "https://github.com/owner/name"
         )
+    if args.issue is not None and not args.pr:
+        parser.error("--issue only works with --pr")
 
     load_env_file()
+    plan: PullRequestPlan | None = None
+    report: list[str] = []  # what happened, for the issue comment (decision 90)
     try:
         injected = client is not None
         if client is None:
@@ -773,10 +827,11 @@ def main(
 
         # Before anything is cloned or asked of the model: a missing token
         # should cost nothing.
-        plan = None
         if target is not None:
             token = get_github_token()
-            plan = PullRequestPlan(github or GitHub(token), target, token, args.setup)
+            plan = PullRequestPlan(
+                github or GitHub(token), target, token, args.setup, args.issue
+            )
 
         # The run's budget starts now, so making the copy and starting the
         # container count against the time limit too (decision 74).
@@ -864,12 +919,15 @@ def main(
             raise
         finally:
             if clone is not None:
-                delivered = finish_clone(clone, args.task, result, plan, interrupted)
+                delivered = finish_clone(clone, args.task, result, plan, interrupted, report)
             elif copy is not None:
                 finish_copy(copy, (confirm_apply or ask_to_apply) if finished else None)
+        report_on_issue(plan, report)
         return 0 if result.finished and delivered else 1
     except (ConfigError, ModelError, SandboxError, RepoError) as error:
         print(f"Error: {error}", file=sys.stderr)
+        report.append(f"The run stopped with an error: {error}")
+        report_on_issue(plan, report)
         return 1
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)

@@ -74,7 +74,8 @@ def push_environment(token: str, environment: Mapping[str, str] = os.environ) ->
 
 
 class GitHub:
-    """The one GitHub call loopsmith makes: open a draft pull request."""
+    """The two GitHub calls loopsmith makes: open a draft pull request, and
+    comment on the issue that asked for it."""
 
     def __init__(self, token: str, transport: Transport = send_json):
         self._token = token
@@ -85,25 +86,36 @@ class GitHub:
     ) -> str:
         """Open it and return its web address. Always a draft, so a person
         has to look at it before it can be merged (decision 86)."""
-        url = f"{API_ROOT}/repos/{repo.owner}/{repo.name}/pulls"
+        request = {"title": title, "head": head, "base": base, "body": body, "draft": True}
+        path = f"repos/{repo.owner}/{repo.name}/pulls"
+        reply = self._post(repo, path, request, "open pull requests")
+        return str(reply.get("html_url", ""))
+
+    def comment_on_issue(self, repo: GitHubRepo, number: int, body: str) -> None:
+        """Say on the issue what the run did (decision 90)."""
+        path = f"repos/{repo.owner}/{repo.name}/issues/{number}/comments"
+        self._post(repo, path, {"body": body}, "comment on issues")
+
+    def _post(self, repo: GitHubRepo, path: str, request: dict, doing: str) -> dict:
+        """POST to GitHub's API; GitHubError, explained, unless it answers
+        201 Created. `doing` says what the token needs to be allowed."""
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": API_VERSION,
             "User-Agent": "loopsmith",  # GitHub refuses requests without one
         }
-        request = {"title": title, "head": head, "base": base, "body": body, "draft": True}
         try:
-            status, reply = self._transport("POST", url, headers, request)
+            status, reply = self._transport("POST", f"{API_ROOT}/{path}", headers, request)
         except ModelError as error:  # the helper's "could not reach" error
             reason = getattr(error.__cause__, "reason", error.__cause__)
             raise GitHubError(f"Could not reach GitHub: {reason}") from None
         if status == 201:
-            return str(reply.get("html_url", ""))
-        raise GitHubError(_explain(status, reply, repo))
+            return reply
+        raise GitHubError(_explain(status, reply, repo, doing))
 
 
-def _explain(status: int, reply: dict, repo: GitHubRepo) -> str:
+def _explain(status: int, reply: dict, repo: GitHubRepo, doing: str) -> str:
     said = str(reply.get("message", "")).strip()
     details = "; ".join(
         str(item.get("message") or item.get("code") or item)
@@ -115,13 +127,15 @@ def _explain(status: int, reply: dict, repo: GitHubRepo) -> str:
     if status == 401:
         advice = "the token is wrong or has expired; make a new one"
     elif status == 403:
-        advice = f"the token may not open pull requests on {repo.full_name}"
+        advice = f"the token may not {doing} on {repo.full_name}"
     elif status == 404:
         advice = f"the token cannot see {repo.full_name}; allow it that repository"
-    elif status == 422:
+    elif status == 422 and doing == "open pull requests":
         advice = "a pull request for this branch may exist already"
-    else:
+    elif doing == "open pull requests":
         advice = "GitHub could not open it"
+    else:
+        advice = "GitHub could not post it"
     return f"HTTP {status}: {advice}. GitHub said: {said or '(nothing)'}"
 
 
@@ -133,11 +147,18 @@ def pull_request_body(
     links: tuple[str, ...] = (),
     setup_files: tuple[str, ...] = (),
     setup_command: str | None = None,
+    issue: int | None = None,
 ) -> str:
     """What the pull request says: what was asked, how the run went, what
     changed, what was left out, and that no person has reviewed it yet. In
-    Markdown, which GitHub shows formatted."""
-    parts = [
+    Markdown, which GitHub shows formatted.
+
+    With an issue, it starts with "Asked for in #N", which GitHub turns
+    into a link both ways. Not "Fixes #N": merging would then close the
+    issue by itself, and whether the agent fixed it is the reviewer's call.
+    """
+    parts = [f"Asked for in #{issue}."] if issue is not None else []
+    parts += [
         "## Task",
         task.strip(),
         "## How the run ended",

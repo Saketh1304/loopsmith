@@ -1,0 +1,80 @@
+# Runs loopsmith on an issue when someone labels it "loopsmith", and
+# answers with a draft pull request and a comment on the issue
+# (decisions 89 and 90).
+#
+# To use it in a repository of yours:
+#   1. Copy this file to .github/workflows/loopsmith.yml there. loopsmith
+#      never pushes workflow files itself (decision 88).
+#   2. Add a repository secret GEMINI_API_KEY (Settings > Secrets and
+#      variables > Actions).
+#   3. Turn on Settings > Actions > General > Workflow permissions >
+#      "Allow GitHub Actions to create and approve pull requests".
+#      It is off by default, and without it no pull request can be opened.
+#   4. Make a label named "loopsmith" and put it on an issue.
+#
+# Only people with triage or write access can add labels, so only they can
+# start a run. The issue's title and text become the task: label only an
+# issue whose text you would give the agent yourself.
+#
+# Optional repository variables (same settings page, "Variables"):
+#   LOOPSMITH_SETUP       a setup command, such as: pip install -e .
+#   LOOPSMITH_IMAGE       python (the default) or java
+#   LOOPSMITH_TIME_LIMIT  minutes (default 30)
+#
+# A pull request opened with the workflow's own token does not start this
+# repository's other workflows, such as its CI; GitHub prevents one
+# workflow from setting off another. Push a commit to the branch, or use a
+# fine-grained token in a secret instead of github.token, to have CI run.
+
+name: loopsmith
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+# One run per issue at a time: labelling it again waits for the first run.
+concurrency:
+  group: loopsmith-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  loopsmith:
+    if: github.event.label.name == 'loopsmith'
+    runs-on: ubuntu-latest  # has Docker, which the sandbox needs
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Pin a commit instead of main to run a version you have checked.
+      - name: Install loopsmith
+        run: pip install "git+https://github.com/Saketh1304/loopsmith@main"
+
+      # The issue's title and text reach the shell only as environment
+      # variables. Written straight into `run:` with ${{ }}, a crafted
+      # title could run as a command ("script injection").
+      - name: Run loopsmith on the issue
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          SETUP: ${{ vars.LOOPSMITH_SETUP }}
+          IMAGE: ${{ vars.LOOPSMITH_IMAGE || 'python' }}
+          TIME_LIMIT: ${{ vars.LOOPSMITH_TIME_LIMIT || '30' }}
+        run: |
+          task="$(printf '%s\n\n%s' "$ISSUE_TITLE" "$ISSUE_BODY")"
+          options=(--repo "$REPOSITORY" --pr --issue "$ISSUE_NUMBER" --yes
+                   --time-limit "$TIME_LIMIT" --sandbox-image "$IMAGE")
+          if [ -n "$SETUP" ]; then
+            options+=(--setup "$SETUP")
+          fi
+          loopsmith "$task" "${options[@]}"
