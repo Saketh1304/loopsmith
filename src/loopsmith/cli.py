@@ -752,7 +752,9 @@ def report_on_issue(plan: PullRequestPlan | None, report: list[str]) -> None:
     """
     if plan is None or plan.issue is None or not report:
         return
-    body = "\n\n".join(["**loopsmith** worked on this issue.", *report])
+    # "ran on", not "worked on": a run can end before the agent's first
+    # answer, as Google's overload did on 2026-12-13 (decision 92).
+    body = "\n\n".join(["**loopsmith** ran on this issue.", *report])
     try:
         plan.github.comment_on_issue(plan.repo, plan.issue, body)
     except GitHubError as error:

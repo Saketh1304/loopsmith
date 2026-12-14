@@ -10,6 +10,7 @@ from loopsmith.llm.retry import (
     OVERLOADED_BASE_DELAY_SECONDS,
     RetryingClient,
     backoff_delay,
+    end_sentence,
 )
 
 
@@ -228,6 +229,7 @@ def test_retries_stop_once_the_run_has_used_its_allowance():
     with pytest.raises(ModelError, match="already used all 2 of its retries") as error_info:
         client.generate([Message("user", "second")])
 
+    assert str(error_info.value).startswith("Internal error. Not retried: ")
     assert not error_info.value.retryable
     assert len(waits) == 2
     assert inner.attempts == 4
@@ -340,3 +342,41 @@ def test_a_timeout_is_waited_out_like_a_503(clock, steady):
 
     assert waits == [15.0, 30.0, 60.0]
     assert budget.retries_used == 0
+
+
+# --- How a "Not retried" message reads (decision 92) ---
+
+
+def test_a_spent_overload_after_a_timeout_reads_as_two_sentences(clock, steady):
+    # Seen live on 2026-12-15 (run 49366379870): "... The read operation
+    # timed out Not retried: the model stayed overloaded ...", with no full
+    # stop between the error and what loopsmith adds.
+    inner = FlakyClient([timed_out() for _ in range(10)])
+    budget = RunBudget(time_limit_seconds=240, clock=clock)  # a minute of overload
+
+    with pytest.raises(ModelError) as error_info:
+        RetryingClient(inner, sleep=lambda seconds: None, budget=budget).generate(
+            [Message("user", "hi")]
+        )
+
+    assert str(error_info.value).startswith(
+        "Could not reach the model server: timed out. Not retried: the model stayed overloaded"
+    )
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Could not reach the model server: timed out", "Could not reach the model server: timed out."),
+        ("High demand", "High demand."),
+        ("timed out \n", "timed out."),
+        ("The model returned an empty answer (finish reason: STOP).", "unchanged"),
+        ("Is the key right?", "unchanged"),
+        ("Stop!", "unchanged"),
+        # Gemini's errors: a full sentence, then the details in parentheses.
+        ("The model server had a problem. Try again shortly. (HTTP 503: Busy.)", "unchanged"),
+        ("The request failed. (HTTP 418: no details given)", "unchanged"),
+    ],
+)
+def test_end_sentence_adds_a_full_stop_only_where_one_is_missing(text, expected):
+    assert end_sentence(text) == (text if expected == "unchanged" else expected)

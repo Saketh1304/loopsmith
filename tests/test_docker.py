@@ -1609,7 +1609,7 @@ def test_the_pull_request_names_the_issue_and_the_issue_hears_back(
     assert github.opened[0]["body"].startswith("Asked for in #7.")
     [(repo, number, comment)] = github.comments
     assert (repo, number) == ("octo/demo", 7)
-    assert comment.startswith("**loopsmith** worked on this issue.")
+    assert comment.startswith("**loopsmith** ran on this issue.")
     assert "Draft pull request: https://github.com/octo/demo/pull/1" in comment
     assert "How the run ended: finished" in comment
     assert "commented on issue #7" in capsys.readouterr().err
@@ -1672,6 +1672,28 @@ def test_the_issue_hears_about_an_error_and_the_work_kept(fake_sandbox, github_s
     [(_, _, comment)] = github.comments
     assert exit_code == 1
     assert "Draft pull request: https://github.com/octo/demo/pull/1" in comment
+    assert "The run stopped with an error: The model server had a problem." in comment
+
+
+class FailsAtOnce:
+    """Fails the first model call, before the agent has answered at all."""
+
+    def generate(self, messages, system=None, tools=None):
+        raise ModelError("The model server had a problem.", status=500)
+
+
+def test_the_issue_hears_when_the_agent_never_answered(fake_sandbox, github_stand_in):
+    # On 2026-12-13 Google's overload ended both Actions runs before the
+    # agent's first answer, and the comment still said "worked on this
+    # issue" (decision 92).
+    github = FakeGitHub()
+
+    exit_code = main(ISSUE_RUN, client=FailsAtOnce(), github=github)
+
+    [(_, _, comment)] = github.comments
+    assert exit_code == 1
+    assert comment.startswith("**loopsmith** ran on this issue.")
+    assert "No files were changed, so there is no pull request." in comment
     assert "The run stopped with an error: The model server had a problem." in comment
 
 

@@ -130,8 +130,9 @@ class RetryingClient:
             if budget.overload_left() < OVERLOADED_BASE_DELAY_SECONDS:
                 allowance = describe_duration(budget.overload_allowance)
                 raise ModelError(
-                    f"{error} Not retried: the model stayed overloaded for the "
-                    f"{allowance} this run may spend waiting for it. Try again later.",
+                    f"{end_sentence(str(error))} Not retried: the model stayed "
+                    f"overloaded for the {allowance} this run may spend waiting "
+                    "for it. Try again later.",
                     status=error.status,
                     retryable=False,
                     timed_out=error.timed_out,
@@ -142,9 +143,9 @@ class RetryingClient:
             # Failed attempts seem to count against the free tier's daily
             # quota, so on a bad day the run stops early (decision 76).
             raise ModelError(
-                f"{error} Not retried: this run has already used all "
-                f"{budget.max_retries} of its retries, so the model server seems "
-                "to be struggling. Try again later.",
+                f"{end_sentence(str(error))} Not retried: this run has already "
+                f"used all {budget.max_retries} of its retries, so the model "
+                "server seems to be struggling. Try again later.",
                 status=error.status,
                 retryable=False,
             ) from error
@@ -153,6 +154,18 @@ class RetryingClient:
 def is_overload(error: ModelError) -> bool:
     """A 503 "high demand", or no answer in time: the model is overloaded."""
     return error.status == OVERLOADED_STATUS or error.timed_out
+
+
+def end_sentence(text: str) -> str:
+    """The text with a full stop added if it does not end a sentence yet,
+    so that "Not retried: ..." can follow it (decision 92).
+
+    "...timed out" gets one. Text that already ends in ".", "!" or "?" does
+    not, nor does Gemini's "... (HTTP 503: ...)": its parentheses follow a
+    full sentence, and a stop after them would read ".)."
+    """
+    text = text.rstrip()
+    return text if text.endswith((".", "!", "?", ")")) else text + "."
 
 
 def backoff_delay(
