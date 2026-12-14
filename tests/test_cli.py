@@ -449,3 +449,17 @@ def test_a_sub_agent_run_is_shown_indented_and_counted_in_the_total(
 
 def test_the_system_prompt_tells_the_model_about_delegate():
     assert "delegate" in system_prompt()
+
+
+def test_a_retry_in_a_timed_run_says_how_much_overload_waiting_is_left(capsys):
+    from loopsmith.budget import RunBudget
+
+    budget = RunBudget(time_limit_seconds=1800)
+    budget.spend_overload(15.0)
+
+    print_retry(ModelError("busy", status=503, retryable=True), 30.0, 2, budget)
+    print_retry(ModelError("broken", status=500, retryable=True), 2.0, 1, budget)
+
+    first, second = capsys.readouterr().err.splitlines()
+    assert first.endswith("retrying in 30s (attempt 2; 7 min 15 s of overload waiting left)")
+    assert second.endswith("retrying in 2s (attempt 1)")  # not overload: nothing added

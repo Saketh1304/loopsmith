@@ -82,3 +82,8 @@ def test_one_run_per_issue_at_a_time():
 
     assert "group: loopsmith-issue-${{ github.event.issue.number }}" in text
     assert "cancel-in-progress: false" in text
+
+
+def test_the_model_can_be_chosen_with_a_repository_variable():
+    # So a less busy model can be tried without changing code (decision 91).
+    assert "GEMINI_MODEL: ${{ vars.LOOPSMITH_MODEL }}" in workflow_text()

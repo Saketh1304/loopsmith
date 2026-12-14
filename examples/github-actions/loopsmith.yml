@@ -19,7 +19,10 @@
 # Optional repository variables (same settings page, "Variables"):
 #   LOOPSMITH_SETUP       a setup command, such as: pip install -e .
 #   LOOPSMITH_IMAGE       python (the default) or java
-#   LOOPSMITH_TIME_LIMIT  minutes (default 30)
+#   LOOPSMITH_TIME_LIMIT  minutes (default 30); a quarter of it, at most
+#                         10 minutes, may go to waiting out an overloaded model
+#   LOOPSMITH_MODEL       another Gemini model, such as a less busy one
+#                         (default: loopsmith's own default)
 #
 # A pull request opened with the workflow's own token does not start this
 # repository's other workflows, such as its CI; GitHub prevents one
@@ -62,6 +65,7 @@ jobs:
       - name: Run loopsmith on the issue
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.LOOPSMITH_MODEL }}  # empty means the default
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}

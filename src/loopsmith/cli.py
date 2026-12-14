@@ -21,7 +21,7 @@ from typing import Callable
 
 from loopsmith import __version__
 from loopsmith.agent import DEFAULT_MAX_STEPS, Agent, AgentResult, Approver
-from loopsmith.budget import BudgetedClient, Clock, RunBudget, describe_seconds
+from loopsmith.budget import BudgetedClient, Clock, RunBudget, describe_duration, describe_seconds
 from loopsmith.config import (
     ConfigError,
     get_api_key,
@@ -32,7 +32,7 @@ from loopsmith.config import (
 from loopsmith.context import DEFAULT_CONTEXT_BUDGET, SummaryReport, TrimReport
 from loopsmith.llm import ModelClient, ModelError, ToolCall, ToolResult, Usage
 from loopsmith.llm.gemini import GeminiClient
-from loopsmith.llm.retry import RetryingClient
+from loopsmith.llm.retry import RetryingClient, is_overload
 from loopsmith.github import (
     GitHub,
     GitHubError,
@@ -270,13 +270,18 @@ def shorten_reason(text: str, limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def print_retry(error: ModelError, delay: float, attempt: int) -> None:
+def print_retry(
+    error: ModelError, delay: float, attempt: int, budget: RunBudget | None = None
+) -> None:
     # Some failures have no HTTP status: a timeout or lost connection (no
     # answer came back) and a malformed tool call (the answer itself was
     # broken). For those, the error's own message says what happened.
     reason = f"HTTP {error.status}" if error.status is not None else shorten_reason(str(error))
+    left = budget.overload_left() if budget is not None and is_overload(error) else None
+    patience = "" if left is None else f"; {describe_duration(left)} of overload waiting left"
     print(
-        f"  .. model call failed ({reason}); retrying in {delay:.0f}s (attempt {attempt})",
+        f"  .. model call failed ({reason}); retrying in {delay:.0f}s "
+        f"(attempt {attempt}{patience})",
         file=sys.stderr,
     )
 
@@ -840,7 +845,11 @@ def main(
             clock=clock or time.monotonic,
         )
         if not injected:
-            client = RetryingClient(client, on_retry=print_retry, budget=budget)
+            client = RetryingClient(
+                client,
+                on_retry=lambda error, delay, attempt: print_retry(error, delay, attempt, budget),
+                budget=budget,
+            )
         # Outermost, and around an injected client too: every request of the
         # run, the sub-agents' and the summaries' included, passes here.
         client = BudgetedClient(client, budget)

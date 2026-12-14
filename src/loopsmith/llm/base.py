@@ -128,6 +128,8 @@ class ModelError(Exception):
     `status` is the HTTP status code, or None for a network failure.
     `retryable` says whether trying again later could succeed.
     `retry_after` is how many seconds the server asked us to wait, if it said.
+    `timed_out` says no answer came back in time, which on a busy day means
+    the same as a 503: the model is overloaded (decision 91).
     """
 
     def __init__(
@@ -136,11 +138,13 @@ class ModelError(Exception):
         status: int | None = None,
         retryable: bool = False,
         retry_after: float | None = None,
+        timed_out: bool = False,
     ):
         super().__init__(message)
         self.status = status
         self.retryable = retryable
         self.retry_after = retry_after
+        self.timed_out = timed_out
 
 
 class ModelClient(Protocol):

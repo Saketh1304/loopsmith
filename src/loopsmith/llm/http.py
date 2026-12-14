@@ -48,6 +48,9 @@ def send_json(
         return error.code, _parse_json(error.read())
     except (urllib.error.URLError, TimeoutError) as error:
         reason = getattr(error, "reason", error)
+        # A read that timed out raises TimeoutError itself; a connection that
+        # timed out arrives as a URLError whose reason is one.
+        timed_out = isinstance(error, TimeoutError) or isinstance(reason, TimeoutError)
         raise ModelError(
-            f"Could not reach the model server: {reason}", retryable=True
+            f"Could not reach the model server: {reason}", retryable=True, timed_out=timed_out
         ) from error

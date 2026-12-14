@@ -8,6 +8,7 @@ from loopsmith.budget import (
     BudgetedClient,
     RunBudget,
     TimeLimitReached,
+    describe_duration,
     describe_seconds,
 )
 from loopsmith.llm import Message, ModelError
@@ -102,3 +103,29 @@ def test_the_client_refuses_a_request_once_time_is_up_without_sending_it(clock):
         client.generate([Message("user", "hi")])
 
     assert inner.calls == []
+
+
+# --- Time for waiting out overload (decision 91) ---
+
+
+def test_overload_may_take_a_quarter_of_the_time_limit_at_most_ten_minutes(clock):
+    assert RunBudget(time_limit_seconds=1800, clock=clock).overload_allowance == 450.0
+    assert RunBudget(time_limit_seconds=7200, clock=clock).overload_allowance == 600.0
+    assert RunBudget(clock=clock).overload_allowance is None  # no time limit
+    assert RunBudget(clock=clock).overload_left() is None
+
+
+def test_overload_waiting_is_counted_down(clock):
+    budget = RunBudget(time_limit_seconds=1800, clock=clock)
+
+    budget.spend_overload(45.0)
+    budget.spend_overload(500.0)
+
+    assert budget.overload_waited == 545.0
+    assert budget.overload_left() == 0.0  # never below zero
+
+
+def test_durations_are_written_in_minutes_and_seconds():
+    assert describe_duration(450) == "7 min 30 s"
+    assert describe_duration(600) == "10 min"
+    assert describe_duration(50.4) == "50 s"

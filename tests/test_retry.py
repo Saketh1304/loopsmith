@@ -1,9 +1,12 @@
+import random
+
 import pytest
 
 from loopsmith.budget import RunBudget, TimeLimitReached
 from loopsmith.llm import Message, ModelError, ModelReply
 from loopsmith.llm.retry import (
     MAX_DELAY_SECONDS,
+    PATIENT_MAX_DELAY_SECONDS,
     OVERLOADED_BASE_DELAY_SECONDS,
     RetryingClient,
     backoff_delay,
@@ -149,7 +152,7 @@ def server_error() -> ModelError:
 
 
 def timed_out() -> ModelError:
-    return ModelError("Could not reach the model server: timed out", retryable=True)
+    return ModelError("Could not reach the model server: timed out", retryable=True, timed_out=True)
 
 
 def test_an_overloaded_server_gets_longer_waits():
@@ -165,11 +168,22 @@ def test_an_overloaded_server_gets_longer_waits():
 
 
 def test_the_longer_waits_are_only_for_overload():
-    # A timeout already took a minute, so its retry needs no extra wait.
-    for error in (server_error(), timed_out()):
-        waits = []
-        RetryingClient(FlakyClient([error]), sleep=waits.append).generate([Message("user", "hi")])
-        assert 2.0 <= waits[0] <= 3.0
+    waits = []
+    RetryingClient(FlakyClient([server_error()]), sleep=waits.append).generate(
+        [Message("user", "hi")]
+    )
+    assert 2.0 <= waits[0] <= 3.0
+
+
+def test_a_timeout_counts_as_overload():
+    # Decision 91 replaces decision 76's "a timeout already took a minute":
+    # on 2026-12-13 the timeouts came mixed in with 503s, and a retry two
+    # seconds later only timed out again.
+    waits = []
+    RetryingClient(FlakyClient([timed_out()]), sleep=waits.append).generate(
+        [Message("user", "hi")]
+    )
+    assert 15.0 <= waits[0] <= 22.5
 
 
 def test_backoff_from_the_overload_base_doubles_and_is_capped():
@@ -229,4 +243,100 @@ def test_slow_down_answers_do_not_use_the_allowance():
     )
 
     assert reply.text == "ok"
+    assert budget.retries_used == 0
+
+
+# --- Waiting out overload in a run with a time limit (decision 91) ---
+
+
+@pytest.fixture
+def steady(monkeypatch):
+    """No random part in the waits, so they can be checked exactly."""
+    monkeypatch.setattr(random, "uniform", lambda low, high: 0.0)
+
+
+def test_a_timed_run_waits_out_overload_in_growing_gaps(clock, steady):
+    # 30 minutes allow 7.5 minutes of waiting: gaps double up to 240 s,
+    # and the last one is cut to what is left.
+    inner = FlakyClient([overloaded() for _ in range(5)])
+    waits = []
+    budget = RunBudget(time_limit_seconds=1800, clock=clock)
+
+    reply = RetryingClient(inner, sleep=waits.append, budget=budget).generate(
+        [Message("user", "hi")]
+    )
+
+    assert reply.text == "ok"
+    assert waits == [15.0, 30.0, 60.0, 120.0, 225.0]
+    assert inner.attempts == 6  # past the four attempts of an untimed run
+    assert budget.overload_left() == 0.0
+    assert budget.retries_used == 0  # overload is counted in time, not retries
+
+
+def test_gaps_stop_doubling_at_the_cap_and_the_allowance_is_at_most_ten_minutes(
+    clock, steady
+):
+    base = OVERLOADED_BASE_DELAY_SECONDS
+    assert backoff_delay(6, base=base, cap=PATIENT_MAX_DELAY_SECONDS) == 240.0  # not 480
+    inner = FlakyClient([overloaded() for _ in range(6)])
+    waits = []
+    budget = RunBudget(time_limit_seconds=7200, clock=clock)  # 2 hours: still 10 minutes
+
+    RetryingClient(inner, sleep=waits.append, budget=budget).generate([Message("user", "hi")])
+
+    assert budget.overload_allowance == 600.0
+    assert waits == [15.0, 30.0, 60.0, 120.0, 240.0, 135.0]  # the last cut to what is left
+
+
+def test_overload_stops_once_its_time_is_spent(clock, steady):
+    inner = FlakyClient([overloaded() for _ in range(10)])
+    waits = []
+    budget = RunBudget(time_limit_seconds=240, clock=clock)  # a minute of overload
+
+    with pytest.raises(ModelError) as error_info:
+        RetryingClient(inner, sleep=waits.append, budget=budget).generate(
+            [Message("user", "hi")]
+        )
+
+    assert waits == [15.0, 30.0, 15.0]
+    message = str(error_info.value)
+    assert "the model stayed overloaded for the 1 min this run may spend waiting" in message
+    assert "Try again later." in message
+    assert not error_info.value.retryable
+
+
+def test_an_untimed_run_keeps_four_attempts_for_overload(steady):
+    inner = FlakyClient([overloaded() for _ in range(10)])
+    waits = []
+    budget = RunBudget()
+
+    with pytest.raises(ModelError, match="High demand"):
+        RetryingClient(inner, sleep=waits.append, budget=budget).generate(
+            [Message("user", "hi")]
+        )
+
+    assert waits == [15.0, 30.0, 60.0]
+    assert budget.retries_used == 3
+
+
+def test_overload_leaves_the_retry_allowance_for_other_errors(clock, steady):
+    # Two overload waits, then a server error that still has its retry.
+    inner = FlakyClient([overloaded(), overloaded(), None, server_error()])
+    budget = RunBudget(time_limit_seconds=1800, max_retries=1, clock=clock)
+    client = RetryingClient(inner, sleep=lambda seconds: None, budget=budget)
+
+    assert client.generate([Message("user", "first")]).text == "ok"
+    assert client.generate([Message("user", "second")]).text == "ok"
+    assert budget.retries_used == 1
+    assert budget.overload_waited == 45.0
+
+
+def test_a_timeout_is_waited_out_like_a_503(clock, steady):
+    inner = FlakyClient([timed_out(), overloaded(), timed_out()])
+    waits = []
+    budget = RunBudget(time_limit_seconds=1800, clock=clock)
+
+    RetryingClient(inner, sleep=waits.append, budget=budget).generate([Message("user", "hi")])
+
+    assert waits == [15.0, 30.0, 60.0]
     assert budget.retries_used == 0

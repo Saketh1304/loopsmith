@@ -84,3 +84,47 @@ def test_unreachable_server_raises_retryable_model_error(monkeypatch):
         send_json("GET", "http://127.0.0.1:1/", {}, None)
 
     assert error_info.value.retryable is True
+
+
+# --- A timeout is marked as one (decision 91) ---
+
+
+def test_a_timeout_is_marked_as_one(monkeypatch):
+    def slow(request, timeout):
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr("urllib.request.urlopen", slow)
+
+    with pytest.raises(ModelError) as error_info:
+        send_json("POST", "http://example.invalid/", {}, {"a": 1})
+
+    assert error_info.value.timed_out is True
+    assert error_info.value.retryable is True
+
+
+def test_a_connection_that_timed_out_is_marked_too(monkeypatch):
+    import urllib.error
+
+    def slow(request, timeout):
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr("urllib.request.urlopen", slow)
+
+    with pytest.raises(ModelError) as error_info:
+        send_json("GET", "http://example.invalid/", {}, None)
+
+    assert error_info.value.timed_out is True
+
+
+def test_a_refused_connection_is_not_a_timeout(monkeypatch):
+    import urllib.error
+
+    def refused(request, timeout):
+        raise urllib.error.URLError(ConnectionRefusedError("refused"))
+
+    monkeypatch.setattr("urllib.request.urlopen", refused)
+
+    with pytest.raises(ModelError) as error_info:
+        send_json("GET", "http://example.invalid/", {}, None)
+
+    assert error_info.value.timed_out is False

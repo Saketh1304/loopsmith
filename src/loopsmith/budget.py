@@ -26,6 +26,13 @@ from loopsmith.llm.base import Message, ModelClient, ModelError, ModelReply, Too
 # and leaves the rest of the day's quota for later.
 DEFAULT_MAX_RETRIES = 6
 
+# With a time limit, waiting out an overloaded model (503s and timeouts)
+# may take up to this share of it, but never more than OVERLOAD_MAX_SECONDS
+# (decision 91). Those waits do not use the retry allowance above: overload
+# is budgeted in time, everything else by count.
+OVERLOAD_SHARE = 0.25
+OVERLOAD_MAX_SECONDS = 600.0
+
 # Returns seconds that only ever go forward. A monotonic clock, unlike the
 # time of day, never jumps when the computer's clock is set: the same
 # difference as System.nanoTime() and System.currentTimeMillis() in Java.
@@ -52,6 +59,15 @@ def describe_seconds(seconds: float) -> str:
     return f"{seconds:g} seconds"
 
 
+def describe_duration(seconds: float) -> str:
+    """A rounded duration such as '7 min 30 s', '50 s' or '10 min'."""
+    whole = round(seconds)
+    minutes, rest = divmod(whole, 60)
+    if minutes and rest:
+        return f"{minutes} min {rest} s"
+    return f"{minutes} min" if minutes else f"{rest} s"
+
+
 class RunBudget:
     """The time limit and the retry allowance of one run.
 
@@ -71,6 +87,24 @@ class RunBudget:
         self._deadline = None if time_limit_seconds is None else clock() + time_limit_seconds
         self.max_retries = max_retries
         self.retries_used = 0
+        # How long overload may be waited out in this run; None without a
+        # time limit, where today's few attempts per call stay (decision 91).
+        self.overload_allowance = (
+            None
+            if time_limit_seconds is None
+            else min(OVERLOAD_MAX_SECONDS, time_limit_seconds * OVERLOAD_SHARE)
+        )
+        self.overload_waited = 0.0
+
+    def overload_left(self) -> float | None:
+        """Seconds of overload waiting the run has left; None without a
+        time limit."""
+        if self.overload_allowance is None:
+            return None
+        return max(0.0, self.overload_allowance - self.overload_waited)
+
+    def spend_overload(self, seconds: float) -> None:
+        self.overload_waited += seconds
 
     def time_left(self) -> float | None:
         """Seconds until the deadline, never below 0; None without a limit."""
