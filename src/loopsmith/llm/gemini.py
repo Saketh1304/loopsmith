@@ -213,7 +213,13 @@ def parse_reply(body: dict) -> ModelReply:
     )
     message = Message("assistant", text, tool_calls, raw=parts)
     return ModelReply(
-        text=text, tool_calls=tool_calls, message=message, usage=parse_usage(body)
+        text=text,
+        tool_calls=tool_calls,
+        message=message,
+        usage=parse_usage(body),
+        # The model that answered. Google sends requests for a retired model
+        # to its replacement, so it can differ from the one asked for.
+        model=body.get("modelVersion"),
     )
 
 

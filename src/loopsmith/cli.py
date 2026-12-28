@@ -8,6 +8,7 @@ Usage:
     loopsmith "fix the failing test" --repo owner/name --yes --time-limit 30
     loopsmith "fix the failing test" --repo owner/name --setup "pip install -e ." --yes
     loopsmith "fix the failing test" --repo owner/name --yes --pr
+    loopsmith "fix the failing test" --repo owner/name --yes --report run.json
     loopsmith --list-models
 """
 
@@ -50,6 +51,7 @@ from loopsmith.repo import (
     commit_message,
     touching_workflows,
 )
+from loopsmith.report import RunRecord, write_report
 from loopsmith.sandbox import (
     SETUP_TIMEOUT_SECONDS,
     SHIPPED_IMAGES,
@@ -127,6 +129,21 @@ def issue_number(text: str) -> int:
     if not text.isdigit() or int(text) < 1:
         raise argparse.ArgumentTypeError(f"'{text}' is not an issue number")
     return int(text)
+
+
+def report_path(text: str) -> Path:
+    """Read --report: a new file in a folder that exists.
+
+    Checked before the run, so a mistyped path costs no model calls. A file
+    that is already there is never replaced: it could be someone's work, or
+    the report of an earlier run that a program would take for this one's.
+    """
+    path = Path(text).resolve()
+    if path.exists():
+        raise argparse.ArgumentTypeError(f"'{text}' already exists; name a new file")
+    if not path.parent.is_dir():
+        raise argparse.ArgumentTypeError(f"the folder of '{text}' does not exist")
+    return path
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -211,6 +228,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="with --pr, the GitHub issue that asked for this run: the pull request "
         "says so, and loopsmith comments on the issue with how the run went",
+    )
+    parser.add_argument(
+        "--report",
+        type=report_path,
+        metavar="FILE",
+        help="when the run ends, however it ends, write what happened to this new "
+        "file as JSON, for another program to read",
     )
     parser.add_argument(
         "--version", action="version", version=f"loopsmith {__version__}"
@@ -609,21 +633,19 @@ def finish_clone(
     clone: Clone,
     task: str,
     result: AgentResult | None,
-    plan: PullRequestPlan | None = None,
-    interrupted: bool = False,
-    report: list[str] | None = None,
+    plan: PullRequestPlan | None,
+    record: RunRecord,
 ) -> bool:
     """Commit the changes on a new branch in the clone, however the run
     ended (decision 79), and with --pr push it and open a draft pull
     request (decision 86).
 
     Returns False when --pr asked for a pull request that was not opened.
-    `report` collects what happened, in sentences for the issue comment.
+    `record` is told what happened, for the issue comment and --report.
     Never raises: it runs while cleaning up, perhaps after something else
     went wrong. Nothing is ever lost: a clone with changes is kept until
     its branch is on GitHub, and only an unchanged one is deleted.
     """
-    report = report if report is not None else []
     message = commit_message(task, run_ending(result), agent_summary(result))
     try:
         committed = clone.commit(branch_name(task), message)
@@ -632,13 +654,14 @@ def finish_clone(
             f"  .. could not commit the changes ({error}). They are in {clone.root}",
             file=sys.stderr,
         )
-        report.append(f"The changes could not be committed: {error}")
+        record.notes.append(f"The changes could not be committed: {error}")
         return plan is None
     if committed is None:
         print("  .. no changes, so nothing was committed", file=sys.stderr)
-        report.append("No files were changed, so there is no pull request.")
+        record.notes.append("No files were changed, so there is no pull request.")
         clone.remove()
         return True
+    record.committed = committed
     count = len(committed.files)
     noun = "file" if count == 1 else "files"
     pushed_note = "" if plan else "; nothing was pushed"
@@ -664,7 +687,7 @@ def finish_clone(
             file=sys.stderr,
         )
         return True
-    return open_pull_request(clone, committed, message, task, result, plan, interrupted, report)
+    return open_pull_request(clone, committed, message, task, result, plan, record)
 
 
 def open_pull_request(
@@ -674,8 +697,7 @@ def open_pull_request(
     task: str,
     result: AgentResult | None,
     plan: PullRequestPlan,
-    interrupted: bool,
-    report: list[str],
+    record: RunRecord,
 ) -> bool:
     """Push the branch and open a draft pull request (decisions 86 to 88).
 
@@ -684,14 +706,14 @@ def open_pull_request(
     once the branch is safely on GitHub.
     """
     kept = f"The commit is in {clone.root}"
-    if interrupted:
+    if record.interrupted:
         print(f"  .. stopped with Ctrl+C, so nothing was pushed. {kept}", file=sys.stderr)
         return False
     try:
         workflows = touching_workflows(clone.changed_paths())
     except RepoError as error:
         print(f"  .. not pushed: the changes could not be listed ({error}). {kept}", file=sys.stderr)
-        report.append(f"The changes were not pushed: they could not be listed ({error}).")
+        record.notes.append(f"The changes were not pushed: they could not be listed ({error}).")
         return False
     if workflows:
         print(
@@ -700,7 +722,7 @@ def open_pull_request(
             f"(decision 88). {kept}",
             file=sys.stderr,
         )
-        report.append(
+        record.notes.append(
             f"The changes touch {short_list(tuple(workflows))}, so they were not pushed: "
             "once pushed, a workflow can run on GitHub with this repository's secrets."
         )
@@ -709,7 +731,7 @@ def open_pull_request(
         clone.push(committed.branch, push_environment(plan.token))
     except RepoError as error:
         print(f"  .. could not push the branch ({error}). {kept}", file=sys.stderr)
-        report.append(f"The branch could not be pushed: {error}")
+        record.notes.append(f"The branch could not be pushed: {error}")
         return False
     print(f"  .. pushed branch {committed.branch} to {plan.repo.full_name}", file=sys.stderr)
     body = pull_request_body(
@@ -732,29 +754,30 @@ def open_pull_request(
             f"{committed.branch} is on GitHub, so one can be opened from it there.",
             file=sys.stderr,
         )
-        report.append(
+        record.notes.append(
             f"Branch `{committed.branch}` is on GitHub, but the pull request could not be "
             f"opened: {error}"
         )
         clone.remove()
         return False
     print(f"  .. opened a draft pull request: {url}", file=sys.stderr)
-    report.append(f"Draft pull request: {url}\n\nHow the run ended: {run_ending(result)}")
+    record.pull_request = url
+    record.notes.append(f"Draft pull request: {url}\n\nHow the run ended: {run_ending(result)}")
     clone.remove()
     return True
 
 
-def report_on_issue(plan: PullRequestPlan | None, report: list[str]) -> None:
+def report_on_issue(plan: PullRequestPlan | None, notes: list[str]) -> None:
     """With --issue, say on the issue what the run did (decision 90).
 
     Best effort: a comment that fails is printed and changes nothing else,
     as the work itself is already committed, pushed or kept.
     """
-    if plan is None or plan.issue is None or not report:
+    if plan is None or plan.issue is None or not notes:
         return
     # "ran on", not "worked on": a run can end before the agent's first
     # answer, as Google's overload did on 2026-12-13 (decision 92).
-    body = "\n\n".join(["**loopsmith** ran on this issue.", *report])
+    body = "\n\n".join(["**loopsmith** ran on this issue.", *notes])
     try:
         plan.github.comment_on_issue(plan.repo, plan.issue, body)
     except GitHubError as error:
@@ -818,14 +841,61 @@ def main(
         )
     if args.issue is not None and not args.pr:
         parser.error("--issue only works with --pr")
+    if args.report is not None and args.list_models:
+        parser.error("--report needs a task: --list-models runs nothing to report on")
 
+    now = clock or time.monotonic
+    started = now()
+    record = RunRecord(args.task or "")
+    try:
+        exit_code = run_task(args, target, record, client, approve, confirm_apply, now, github)
+    except Exception as error:
+        # A bug in loopsmith. The program reading the report should hear of
+        # it too; then it goes on to Python, which prints it and exits 1.
+        record.error = error
+        save_report(args.report, record, 1, now() - started)
+        raise
+    return save_report(args.report, record, exit_code, now() - started)
+
+
+def save_report(path: Path | None, record: RunRecord, exit_code: int, seconds: float) -> int:
+    """Write the --report file, if one was asked for.
+
+    Returns the run's exit code, or 1 when the file could not be written: a
+    program that waits for the report must not be told all went well.
+    """
+    if path is None:
+        return exit_code
+    try:
+        write_report(path, record.to_json(exit_code, seconds))
+    except OSError as error:
+        print(f"Error: could not write the report to {path} ({error})", file=sys.stderr)
+        return 1
+    print(f"  .. wrote the report to {path}", file=sys.stderr)
+    return exit_code
+
+
+def run_task(
+    args: argparse.Namespace,
+    target: GitHubRepo | None,
+    record: RunRecord,
+    client: ModelClient | None,
+    approve: Approver | None,
+    confirm_apply: ApplyConfirmer | None,
+    clock: Clock,
+    github: GitHub | None,
+) -> int:
+    """Do what the checked arguments ask for, and return the exit code.
+
+    `target` is --pr's repository. `record` is told what happened on the way.
+    """
     load_env_file()
     plan: PullRequestPlan | None = None
-    report: list[str] = []  # what happened, for the issue comment (decision 90)
     try:
         injected = client is not None
+        record.model = get_model_name()
         if client is None:
-            client = GeminiClient(get_api_key(), get_model_name())
+            client = GeminiClient(get_api_key(), record.model)
 
         if args.list_models:
             for name in client.list_models():
@@ -844,8 +914,9 @@ def main(
         # container count against the time limit too (decision 74).
         budget = RunBudget(
             time_limit_seconds=None if args.time_limit is None else args.time_limit * 60,
-            clock=clock or time.monotonic,
+            clock=clock,
         )
+        record.budget = budget
         if not injected:
             client = RetryingClient(
                 client,
@@ -876,9 +947,7 @@ def main(
         else:
             root = copy.root if copy is not None else project
             git_dir = project / ".git"
-        result: AgentResult | None = None
         finished = False
-        interrupted = False
         delivered = True  # False when --pr's pull request was not opened
         try:
             workspace = Workspace(root)
@@ -891,7 +960,7 @@ def main(
                 git_dir=git_dir,
                 budget=budget,
                 work=clone if clone is not None else copy,
-                clock=clock or time.monotonic,
+                clock=clock,
             )
             try:
                 subagents = SubAgents(
@@ -915,7 +984,7 @@ def main(
                     on_trim=print_trim,
                     on_summary=print_summary,
                 )
-                result = agent.run(args.task)
+                result = record.result = agent.run(args.task)
             finally:
                 # Before any review or commit: nothing may still be writing
                 # to the copy or the clone.
@@ -926,20 +995,25 @@ def main(
             finished = True
         except KeyboardInterrupt:
             # The user stopped the run: nothing goes to GitHub.
-            interrupted = True
+            record.interrupted = True
             raise
         finally:
             if clone is not None:
-                delivered = finish_clone(clone, args.task, result, plan, interrupted, report)
+                delivered = finish_clone(clone, args.task, record.result, plan, record)
             elif copy is not None:
                 finish_copy(copy, (confirm_apply or ask_to_apply) if finished else None)
-        report_on_issue(plan, report)
+            work = clone or copy
+            if work is not None and work.root.exists():
+                record.folder = work.root  # kept, because it holds changes
+        report_on_issue(plan, record.notes)
         return 0 if result.finished and delivered else 1
     except (ConfigError, ModelError, SandboxError, RepoError) as error:
         print(f"Error: {error}", file=sys.stderr)
-        report.append(f"The run stopped with an error: {error}")
-        report_on_issue(plan, report)
+        record.error = error
+        record.notes.append(f"The run stopped with an error: {error}")
+        report_on_issue(plan, record.notes)
         return 1
     except KeyboardInterrupt:
+        record.interrupted = True  # also when it came before the run began
         print("\nInterrupted.", file=sys.stderr)
         return 130

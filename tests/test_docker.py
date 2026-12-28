@@ -5,6 +5,7 @@ loopsmith would run and answers with scripted results. The real thing is
 tested in test_docker_live.py, which only runs when asked to.
 """
 
+import json
 import os
 import re
 import shutil
@@ -1712,3 +1713,104 @@ def test_a_failed_comment_changes_nothing_else(fake_sandbox, github_stand_in, ca
 
     assert exit_code == 0  # the pull request is open; the comment was extra
     assert "could not comment on issue #7 (HTTP 403" in capsys.readouterr().err
+
+
+# --- --report: how the run went, for another program (decision 93) ---
+
+
+@pytest.fixture
+def report(tmp_path_factory):
+    return tmp_path_factory.mktemp("report") / "run.json"
+
+
+def test_the_report_says_where_the_work_is(fake_sandbox, source_repo, report):
+    main(
+        ["Fix the bug", "--repo", str(source_repo), "--yes", "--report", str(report)],
+        client=FakeClient([EDIT_STATS, "Done."]),
+    )
+
+    found = json.loads(report.read_bytes())
+    root = Path(found["folder"])
+    assert root == fake_sandbox.made[0].root
+    assert found["branch"] == git_out(root, "rev-parse", "--abbrev-ref", "HEAD")
+    assert found["commit"] == git_out(root, "rev-parse", "--short", "HEAD")
+    assert found["changed_files"] == ["M  stats.py"]
+
+
+def test_the_report_of_a_run_that_changed_nothing_names_no_folder(
+    fake_sandbox, source_repo, report
+):
+    main(
+        ["Look", "--repo", str(source_repo), "--report", str(report)],
+        client=FakeClient(["Nothing to do."]),
+    )
+
+    found = json.loads(report.read_bytes())
+    assert found["outcome"] == "finished"
+    assert (found["folder"], found["branch"], found["changed_files"]) == (None, None, [])
+
+
+def test_the_report_of_a_failed_run_still_has_its_work(fake_sandbox, source_repo, report):
+    main(
+        ["Fix the bug", "--repo", str(source_repo), "--yes", "--report", str(report)],
+        client=EditThenFail(),
+    )
+
+    found = json.loads(report.read_bytes())
+    assert (found["outcome"], found["error"]["kind"]) == ("error", "model")
+    assert found["changed_files"] == ["M  stats.py"]
+    assert Path(found["folder"]).is_dir()
+
+
+def test_a_failed_setup_is_reported_as_one(fake_sandbox, source_repo, report, monkeypatch):
+    monkeypatch.setattr(fake_sandbox, "setup_result", CommandResult(1, "no such package\n"))
+
+    main(
+        ["Fix", "--repo", str(source_repo), "--setup", "pip install x", "--report", str(report)],
+        client=FakeClient(["never used"]),
+    )
+
+    found = json.loads(report.read_bytes())
+    assert (found["outcome"], found["error"]["kind"]) == ("error", "setup")
+    assert found["model_calls"] == 0
+
+
+def test_the_report_names_the_pull_request(fake_sandbox, github_stand_in, report):
+    main(
+        [*PR_RUN, "--report", str(report)],
+        client=FakeClient([EDIT_STATS, "Done."]),
+        github=FakeGitHub(),
+    )
+
+    found = json.loads(report.read_bytes())
+    assert found["pull_request"] == "https://github.com/octo/demo/pull/1"
+    assert found["folder"] is None  # the work is on GitHub now
+    assert found["branch"] == pushed_branches(github_stand_in)
+
+
+def test_a_finished_run_without_its_pull_request_says_why(fake_sandbox, github_stand_in, report):
+    # The agent did its part, so the outcome is "finished"; the exit code
+    # and the note say the pull request is missing.
+    main(
+        [*PR_RUN, "--report", str(report)],
+        client=FakeClient([EDIT_STATS, "Done."]),
+        github=FakeGitHub(error=GitHubError("HTTP 422: no")),
+    )
+
+    found = json.loads(report.read_bytes())
+    assert (found["outcome"], found["exit_code"]) == ("finished", 1)
+    assert found["pull_request"] is None
+    assert "the pull request could not be opened: HTTP 422: no" in found["notes"][0]
+
+
+def test_a_copy_that_was_not_applied_is_in_the_report(fake_sandbox, tmp_path, report):
+    (tmp_path / "stats.py").write_bytes(b"buggy\n")
+
+    main(
+        ["Fix the bug", "--sandbox", "--yes", "--report", str(report)],
+        client=FakeClient([EDIT_STATS, "Done."]),
+        confirm_apply=ReviewAnswer(False),
+    )
+
+    folder = Path(json.loads(report.read_bytes())["folder"])
+    assert (folder / "stats.py").read_bytes() == b"fixed\n"

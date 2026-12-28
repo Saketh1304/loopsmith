@@ -103,13 +103,15 @@ class ModelReply:
     """What the model answered.
 
     `message` is the assistant turn to append to the history. `usage` is
-    None when the provider did not report token counts.
+    None when the provider did not report token counts, and `model` when it
+    did not say which model answered.
     """
 
     text: str
     tool_calls: tuple[ToolCall, ...] = ()
     message: Message | None = None
     usage: Usage | None = None
+    model: str | None = None
 
     def as_message(self) -> Message:
         if self.message is not None:

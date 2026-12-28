@@ -368,6 +368,16 @@ def test_missing_token_counts_are_zero():
     assert parse_reply(body).usage == Usage(input_tokens=50)
 
 
+def test_the_model_that_answered_is_read():
+    # Google sends requests for a retired model to its replacement, and only
+    # the reply says so (decision 93).
+    body = reply_body("hi")
+    body["modelVersion"] = "gemini-3.6-flash"
+
+    assert parse_reply(body).model == "gemini-3.6-flash"
+    assert parse_reply(reply_body("hi")).model is None
+
+
 def test_reply_without_usage_metadata_has_no_usage():
     assert parse_reply(reply_body("hi")).usage is None
 

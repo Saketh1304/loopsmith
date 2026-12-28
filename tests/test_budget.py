@@ -11,7 +11,7 @@ from loopsmith.budget import (
     describe_duration,
     describe_seconds,
 )
-from loopsmith.llm import Message, ModelError
+from loopsmith.llm import Message, ModelError, ModelReply, Usage
 from loopsmith.llm.fake import FakeClient
 
 
@@ -103,6 +103,27 @@ def test_the_client_refuses_a_request_once_time_is_up_without_sending_it(clock):
         client.generate([Message("user", "hi")])
 
     assert inner.calls == []
+
+
+def test_the_client_counts_what_the_answered_requests_used():
+    budget = RunBudget()
+    client = BudgetedClient(
+        FakeClient(
+            [
+                ModelReply("a", usage=Usage(100, 10, 5), model="one"),
+                ModelReply("b", usage=Usage(200, 20, 0), model="one"),
+                ModelReply("c"),  # the provider gave no counts and no name
+            ]
+        ),
+        budget,
+    )
+
+    for _ in range(3):
+        client.generate([Message("user", "hi")])
+
+    assert budget.model_calls == 3
+    assert budget.usage == Usage(300, 30, 5)
+    assert budget.models == {"one"}
 
 
 # --- Time for waiting out overload (decision 91) ---

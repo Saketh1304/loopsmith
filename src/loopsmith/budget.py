@@ -18,7 +18,7 @@ in Java its Deadline class does the job of RunBudget's time limit.
 import time
 from typing import Callable
 
-from loopsmith.llm.base import Message, ModelClient, ModelError, ModelReply, ToolSpec
+from loopsmith.llm.base import Message, ModelClient, ModelError, ModelReply, ToolSpec, Usage
 
 # How many failed model calls a whole run may try again, the main agent,
 # sub-agents and summaries together (decision 76). Each call still gets up
@@ -95,6 +95,18 @@ class RunBudget:
             else min(OVERLOAD_MAX_SECONDS, time_limit_seconds * OVERLOAD_SHARE)
         )
         self.overload_waited = 0.0
+        # What the run has spent on the model so far, for --report (decision
+        # 93): answered calls, their tokens, and which models answered.
+        self.model_calls = 0
+        self.usage = Usage()
+        self.models: set[str] = set()
+
+    def count_reply(self, reply: ModelReply) -> None:
+        self.model_calls += 1
+        if reply.usage is not None:
+            self.usage = self.usage + reply.usage
+        if reply.model is not None:
+            self.models.add(reply.model)
 
     def overload_left(self) -> float | None:
         """Seconds of overload waiting the run has left; None without a
@@ -134,7 +146,8 @@ class RunBudget:
 
 
 class BudgetedClient:
-    """Refuses to send a model request once the run's time is up.
+    """Refuses to send a model request once the run's time is up, and counts
+    what the answered ones used.
 
     It wraps the client the way RetryingClient does (decision 27): the main
     agent, its sub-agents and the summary calls all share one client, so
@@ -153,4 +166,6 @@ class BudgetedClient:
         tools: list[ToolSpec] | None = None,
     ) -> ModelReply:
         self._budget.check()
-        return self._inner.generate(messages, system=system, tools=tools)
+        reply = self._inner.generate(messages, system=system, tools=tools)
+        self._budget.count_reply(reply)
+        return reply
