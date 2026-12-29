@@ -139,9 +139,6 @@ def run_try(
     env = {
         **os.environ,
         MODEL_VAR: settings.model,
-        # Its output goes to a file here, and on Windows Python would write
-        # that in an old encoding which cannot hold every character.
-        "PYTHONUTF8": "1",
     }
     with temporary_folder("task") as repo:
         make_repository(task, repo)

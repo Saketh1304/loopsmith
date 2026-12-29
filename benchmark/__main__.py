@@ -9,6 +9,7 @@ from benchmark.runner import Settings, run_benchmark, summary
 from benchmark.scoring import check_task, docker_sandbox
 from benchmark.spring_image import ensure_spring_image
 from benchmark.tasks import TaskError, load_tasks
+from loopsmith.cli import use_utf8
 from loopsmith.sandbox import SandboxError
 
 RESULTS_FOLDER = Path(__file__).resolve().parent / "results"
@@ -105,6 +106,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    use_utf8()  # `run > log.txt` must not die on a character after an hour
     args = build_parser().parse_args(argv)
     try:
         return check(args.tasks) if args.command == "check" else run(args)

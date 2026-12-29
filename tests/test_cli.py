@@ -1,4 +1,5 @@
 import io
+import sys
 
 import pytest
 
@@ -348,6 +349,87 @@ def test_a_sub_agent_trim_is_shown_indented(monkeypatch, tmp_path, capsys):
     # Indented like the sub-agent's other lines, not like the main agent's.
     assert "      .. trimmed 1 old tool result, about" in err
     assert "\n  .. trimmed" not in err
+
+
+# --- Output that goes to a file or another program (decision 99) ---
+
+
+class Redirected(io.TextIOWrapper):
+    """Output as Windows gives it to `loopsmith "..." > answer.txt`: bytes in
+    an old encoding. Made by hand, so every system can test it."""
+
+    def __init__(self, terminal: bool = False):
+        self.file = io.BytesIO()
+        self.terminal = terminal
+        super().__init__(self.file, encoding="cp1252")
+
+    def isatty(self):
+        return self.terminal
+
+    def written(self) -> bytes:
+        self.flush()
+        return self.file.getvalue()
+
+
+@pytest.fixture
+def redirect(monkeypatch, tmp_path):
+    """Returns a function that switches stdout and stderr, for the test to
+    call: pytest puts its own back after a fixture has run."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+
+    def switch(terminal: bool = False) -> tuple[Redirected, Redirected]:
+        out, err = Redirected(terminal), Redirected(terminal)
+        monkeypatch.setattr(sys, "stdout", out)
+        monkeypatch.setattr(sys, "stderr", err)
+        return out, err
+
+    return switch
+
+
+def test_an_answer_with_a_check_mark_can_be_saved_to_a_file(redirect):
+    out, _ = redirect()
+
+    exit_code = main(["hi"], client=FakeClient(["All tests pass \u2713 caf\u00e9"]))
+
+    assert exit_code == 0
+    assert out.written().decode("utf-8").strip() == "All tests pass \u2713 caf\u00e9"
+
+
+def test_progress_is_in_the_same_encoding_as_the_answer(redirect):
+    # `> run.log 2>&1` puts both in one file, which can only have one.
+    _, err = redirect()
+    call = ToolCall("read_file", {"path": "caf\u00e9 \u2713.txt"})
+
+    main(["hi"], client=FakeClient([call, "Done."]))
+
+    assert "caf\u00e9 \u2713.txt" in err.written().decode("utf-8")
+
+
+def test_half_a_character_is_escaped_instead_of_ending_the_run(redirect):
+    # A model can send one in its JSON, and UTF-8 has no bytes for it.
+    out, _ = redirect()
+
+    assert main(["hi"], client=FakeClient(["odd: \ud800"])) == 0
+
+    assert out.written().strip() == b"odd: \\ud800"
+
+
+def test_an_encoding_the_user_chose_is_kept(redirect, monkeypatch):
+    out, _ = redirect()
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+
+    assert main(["hi"], client=FakeClient(["\u2713 caf\u00e9"])) == 0
+
+    assert out.written().strip() == b"\\u2713 caf\xe9"  # what does not fit is escaped
+
+
+def test_a_terminal_keeps_its_own_encoding(redirect):
+    out, _ = redirect(terminal=True)
+
+    assert main(["hi"], client=FakeClient(["caf\u00e9"])) == 0
+
+    assert out.written().strip() == b"caf\xe9"
 
 
 def test_no_usage_line_when_the_model_reports_no_counts(monkeypatch, tmp_path, capsys):

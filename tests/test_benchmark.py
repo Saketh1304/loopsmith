@@ -6,8 +6,10 @@ real one, run inside the test with scripted model replies, so its options and
 its report are checked against what the benchmark expects of them.
 """
 
+import io
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -559,6 +561,19 @@ def test_check_says_which_tasks_are_right(bench, task, capsys):
     assert "Tests that start passing with the fix: 1; that pass before and after: 2" in out
     assert "1 of 1 tasks are right" in out
     assert task.expected().starts_passing == ("shop.TotalTest.multiplies",)
+
+
+def test_output_saved_to_a_file_can_hold_any_character(bench, task, monkeypatch):
+    # As Windows gives it to `python -m benchmark check > log.txt`.
+    file = io.BytesIO()
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(file, encoding="cp1252"))
+    write(task.folder, {"fix/\u2713.txt": "not in src/main"})
+
+    assert bench(["check"]) == 1
+
+    sys.stdout.flush()
+    assert "not \u2713.txt" in file.getvalue().decode("utf-8")
 
 
 def test_check_goes_on_after_a_wrong_task(bench, task, capsys):

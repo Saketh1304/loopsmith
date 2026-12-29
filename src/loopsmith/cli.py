@@ -13,7 +13,9 @@ Usage:
 """
 
 import argparse
+import io
 import math
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -261,6 +263,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 # Progress messages go to stderr so that stdout holds only the final
 # answer, which keeps the output usable in scripts.
+
+
+def use_utf8() -> None:
+    """Write UTF-8 when the output goes to a file or another program, and
+    never fail because of a character (decision 99).
+
+    On Windows, Python writes redirected output in an old encoding that
+    holds about 250 characters. One check mark in the agent's answer, and
+    `loopsmith "..." > answer.txt` ended in an error with an empty file,
+    after all the work was done.
+
+    What even UTF-8 cannot hold, half of a character pair, is written as an
+    escape such as \\ud800. An encoding the user chose with PYTHONIOENCODING
+    is kept, and so is a terminal's, which already matches the terminal.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue  # a stand-in, or None in a program without a console
+        keep = stream.isatty() or os.environ.get("PYTHONIOENCODING")
+        stream.reconfigure(
+            encoding=None if keep else "utf-8",  # None changes nothing
+            errors="backslashreplace",
+        )
 
 
 def print_tool_call(call: ToolCall, result: ToolResult, indent: str = "  ") -> None:
@@ -836,6 +861,7 @@ def main(
     created, the user is asked on the terminal, time is the real time, and
     --pr talks to the real GitHub.
     """
+    use_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.task and not args.list_models:

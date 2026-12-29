@@ -262,6 +262,11 @@ loopsmith "task" --repo owner/name --yes --pr --issue 7
 loopsmith --list-models
 ```
 
+The answer goes to stdout and the progress to stderr, both in UTF-8, so
+`loopsmith "task" > answer.txt` saves only the answer. Windows PowerShell 5.1
+reads a program's output in an older encoding; to save characters such as
+`é` there, run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
+
 | Option | What it does |
 |---|---|
 | `--yes`, `-y` | Approve every change and command without asking |
