@@ -69,7 +69,7 @@ from loopsmith.sandbox import (
 )
 from loopsmith.subagent import SubAgents
 from loopsmith.tools import Workspace, default_tools, research_tools
-from loopsmith.tools.shell import MIN_COMMAND_SECONDS
+from loopsmith.tools.shell import DEFAULT_TIMEOUT_SECONDS, MIN_COMMAND_SECONDS
 
 
 def system_prompt(executor: Executor | None = None) -> str:
@@ -124,6 +124,15 @@ def positive_minutes(text: str) -> float:
     return minutes
 
 
+def command_seconds(text: str) -> int:
+    """Read --command-timeout: whole seconds, enough to run something."""
+    if not text.isdigit() or int(text) < MIN_COMMAND_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"'{text}' is not a number of seconds, {MIN_COMMAND_SECONDS} or more"
+        )
+    return int(text)
+
+
 def issue_number(text: str) -> int:
     """Read --issue: a GitHub issue's number, such as 7."""
     if not text.isdigit() or int(text) < 1:
@@ -169,6 +178,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="MINUTES",
         help="stop the run after this many minutes, keeping the work so far "
         "(no limit by default)",
+    )
+    parser.add_argument(
+        "--command-timeout",
+        type=command_seconds,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help="stop a command the agent runs after this many seconds "
+        f"(default {DEFAULT_TIMEOUT_SECONDS}); raise it for a project whose tests are slow",
     )
     parser.add_argument(
         "--context-budget",
@@ -974,7 +991,10 @@ def run_task(
                 )
                 agent = Agent(
                     client,
-                    tools=[*default_tools(workspace, executor, budget), subagents.tool()],
+                    tools=[
+                        *default_tools(workspace, executor, budget, args.command_timeout),
+                        subagents.tool(),
+                    ],
                     system=system_prompt(executor),
                     max_steps=args.max_steps,
                     on_tool=print_tool_call,

@@ -10,7 +10,7 @@ from loopsmith.tools.files import (
     read_file_tool,
     write_file_tool,
 )
-from loopsmith.tools.shell import run_command_tool
+from loopsmith.tools.shell import DEFAULT_TIMEOUT_SECONDS, run_command_tool
 
 __all__ = ["Tool", "ToolError", "Workspace", "default_tools", "research_tools"]
 
@@ -19,16 +19,18 @@ def default_tools(
     workspace: Workspace,
     executor: Executor | None = None,
     budget: RunBudget | None = None,
+    command_timeout: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> list[Tool]:
     """Every tool the main agent has. `executor` says where run_command
     runs its commands; None means on this machine. `budget` holds the
-    run's deadline, which shortens a command's time limit near the end."""
+    run's deadline, which shortens a command's time limit near the end.
+    `command_timeout` is that limit, in seconds, the rest of the time."""
     return [
         list_files_tool(workspace),
         read_file_tool(workspace),
         edit_file_tool(workspace),
         write_file_tool(workspace),
-        run_command_tool(workspace, executor=executor, budget=budget),
+        run_command_tool(workspace, command_timeout, executor, budget),
     ]
 
 

@@ -114,6 +114,15 @@ def test_the_time_limit_must_be_minutes_above_zero(value, capsys):
     assert client.calls == []
 
 
+@pytest.mark.parametrize("value", ["0", "4", "-60", "1.5", "soon"])
+def test_the_command_timeout_must_be_whole_seconds_from_five(value, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["hi", f"--command-timeout={value}"], client=FakeClient(["never used"]))
+
+    assert exit_info.value.code == 2
+    assert "is not a number of seconds, 5 or more" in capsys.readouterr().err
+
+
 def test_model_error_is_reported_cleanly(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
 

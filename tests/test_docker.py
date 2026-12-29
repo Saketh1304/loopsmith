@@ -744,6 +744,7 @@ class FakeSandbox:
         self.started = False
         self.stopped = False
         self.commands: list[str] = []
+        self.timeouts: list[int] = []  # each command's time limit
         self.setup_commands: list[str] = []
         self.setup_timeouts: list[int] = []
         FakeSandbox.made.append(self)
@@ -769,6 +770,7 @@ class FakeSandbox:
 
     def run(self, command, timeout_seconds):
         self.commands.append(command)
+        self.timeouts.append(timeout_seconds)
         return CommandResult(0, "ran in the box")
 
 
@@ -830,6 +832,35 @@ def test_sandbox_flag_runs_commands_in_the_container(fake_sandbox, capsys):
         f"starting the sandbox container ({LOOPSMITH_IMAGE}, no network)"
         in capsys.readouterr().err
     )
+
+
+def test_a_command_gets_sixty_seconds_or_what_command_timeout_says(fake_sandbox):
+    # Decision 95: a Spring Boot project's tests can need more than a minute.
+    def run(*flags: str) -> tuple[int, str]:
+        client = FakeClient([ToolCall("run_command", {"command": "mvn test"}), "Done."])
+        main(["test it", "--sandbox", "--yes", *flags], client=client)
+        [tool] = [tool for tool in client.calls[0][2] if tool.name == "run_command"]
+        return fake_sandbox.made[-1].timeouts[0], tool.description
+
+    limit, description = run()
+    assert limit == 60
+    assert "stopped after 60 seconds" in description
+
+    limit, description = run("--command-timeout", "180")
+    assert limit == 180
+    assert "stopped after 180 seconds" in description  # the model is told too
+
+
+def test_the_time_limit_still_cuts_a_long_command_timeout(fake_sandbox, clock):
+    client = FakeClient([ToolCall("run_command", {"command": "mvn test"}), "Done."])
+
+    main(
+        ["test it", "--sandbox", "--yes", "--command-timeout", "180", "--time-limit", "2"],
+        client=client,
+        clock=clock,
+    )
+
+    assert fake_sandbox.made[0].timeouts == [120]
 
 
 def test_the_first_run_builds_the_image_and_says_so(fake_sandbox, capsys):
