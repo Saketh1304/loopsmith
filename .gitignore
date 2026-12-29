@@ -8,6 +8,12 @@ __pycache__/
 build/
 dist/
 
+# Java: what Maven builds in the benchmark's tasks
+target/
+
+# The benchmark's results
+benchmark/results/
+
 # Virtual environments
 .venv/
 venv/

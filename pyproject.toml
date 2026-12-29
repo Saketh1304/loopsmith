@@ -26,4 +26,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+# "." is for the benchmark, which is not part of the installed package.
+pythonpath = ["src", "."]
